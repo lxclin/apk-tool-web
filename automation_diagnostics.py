@@ -57,6 +57,16 @@ def field_snapshot(fields: dict[str, Any] | None) -> dict[str, Any]:
         "detection_retry_exhausted": bool(fields.get("_detection_retry_exhausted")),
         "runtime_code": str(fields.get("_runtime_code") or "")[:80],
         "runtime_rule": str(fields.get("_runtime_rule_id") or "")[:80],
+        "foreground_status": str((fields.get('_foreground_state') or {}).get('status') or '')[:80],
+        "foreground_review_required": bool(fields.get('_foreground_review_required')),
+        "launch_failure_reason": str((fields.get('_launch_diagnostics') or {}).get('reason_code') or '')[:80],
+        "launch_diagnostics_status": str((fields.get('_launch_diagnostics') or {}).get('status') or '')[:80],
+        "recognition_rules": dict(fields.get('_recognition_rules') or {}),
+        "ad_id_source": str(fields.get('广告ID识别来源') or '')[:80],
+        "candidate_pending_validation": any(fields.get(key) for key in (
+            '_max_prefs_pending_validation', '_tradplus_explicit_pending_validation',
+            '_admob_prefs_pending_validation', '_admob_assets_pending_validation',
+            '_topon_presets_pending_validation')),
     }
 
 
@@ -68,6 +78,14 @@ def replay_snapshot(result: dict[str, Any] | None, *, round_number: int) -> dict
         "code": str(result.get("code") or "")[:80],
         "ok": bool(result.get("ok")),
     }
+    if result.get('elapsed_seconds') is not None:
+        summary['listen_seconds'] = result['elapsed_seconds']
+    for key, allowed in (
+        ('admob_environment', ('confirmed', 'status')),
+        ('admob_compatibility', ('attempted', 'restored', 'baseline_code', 'trial_code', 'verified_formats')),
+    ):
+        if isinstance(result.get(key), dict):
+            summary[key] = {k: result[key][k] for k in allowed if k in result[key]}
     for ad_type in ("interstitial", "rewarded"):
         state = result.get(ad_type) or {}
         summary[ad_type] = {
@@ -76,6 +94,10 @@ def replay_snapshot(result: dict[str, Any] | None, *, round_number: int) -> dict
             "displayed": bool(state.get("displayed")),
             "error_count": len(state.get("errors") or []),
         }
+        for key in ('last_load_seconds', 'display_after_request_seconds', 'last_failure_status', 'last_failure_reason',
+                    'last_failure_code', 'last_failure_platform', 'request_in_flight', 'load_timeout_source'):
+            if state.get(key) is not None and state.get(key) != '':
+                summary[ad_type][key] = state[key]
     return summary
 
 
@@ -153,6 +175,29 @@ def analyze_reports(reports: list[dict], *, now: datetime | None = None) -> dict
             add(package, "PROVISIONAL_RESULT_REVERSED", "medium",
                 [earlier_provisional[-1], latest], "早期暂不适配或待复检结论后来被回放成功覆盖")
         for item in history:
+            events = item.get('events') or []
+            if item.get('result_code') in {'APP_LAUNCH_NOT_CONFIRMED', 'AGGREGATION_RESTART_FAILED'} and not (
+                    item.get('fields') or {}).get('_launch_diagnostics'):
+                add(package, 'LAUNCH_FAILURE_WITHOUT_SYSTEM_EVIDENCE', 'medium', [item],
+                    '启动失败报告缺少启动命令、入口与本轮目标系统记录，现有 UID 日志不足以定位原因')
+            interrupted = [event for event in events if event.get('stage') == 'raw_log_stream_ended'
+                           or (event.get('stage') == 'raw_log_archive_finished' and (
+                               ((event.get('data') or {}).get('details') or {}).get('had_interruptions')
+                               or ((event.get('data') or {}).get('details') or {}).get('status') in {
+                                   'stream_ended', 'write_failed', 'finalize_failed'}))]
+            if interrupted:
+                add(package, 'RAW_LOG_INTERRUPTED', 'high', [item],
+                    '原始日志采集中断或写入失败；即使恢复仍有缺失区间，不作为完整样本')
+            overruns = [event for event in events if event.get('stage') == 'operation_timing'
+                        and _safe_int(((event.get('data') or {}).get('details') or {}).get('elapsed_seconds'))
+                        > _safe_int(((event.get('data') or {}).get('details') or {}).get('budget_seconds')) + 5]
+            if overruns or item.get('result_code') == 'DETECTION_STAGE_TIMEOUT':
+                add(package, 'STAGE_TIME_BUDGET_EXCEEDED', 'high', [item],
+                    '有操作实际耗时超过目标预算，需结合阶段与暂停事件检查设备/API 等待')
+            timings = [(event.get('data') or {}).get('timing') or {} for event in events]
+            if any(_safe_int(t.get('wall_monotonic_gap_seconds')) >= 30 for t in timings):
+                add(package, 'WALL_CLOCK_GAP', 'medium', [item],
+                    '墙钟与单调时钟间隔明显不同，需核对电脑休眠或时钟调整，不能直接归为程序卡死')
             if item.get("status") == "running":
                 updated = _parse_time(item.get("updated_at"))
                 if updated and now - updated.astimezone(now.tzinfo) > timedelta(minutes=15):

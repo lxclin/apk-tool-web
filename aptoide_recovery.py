@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
+import urllib.error
 import zipfile
 
 from adb_pusher import (
@@ -21,6 +22,10 @@ from adb_pusher import (
 
 # Only the source used in our full download evaluation is enabled initially.
 TRUSTED_STORES = frozenset({"appupdater"})
+
+
+class PackageNotFound(ValueError):
+    pass
 
 
 def _check_cancelled(cancelled):
@@ -55,8 +60,13 @@ def _metadata(package, device):
            + urllib.parse.quote(package, safe="") + "/aab=1?"
            + urllib.parse.urlencode({"q": query}))
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        body = json.loads(response.read(4 * 1024 * 1024))
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = json.loads(response.read(4 * 1024 * 1024))
+    except urllib.error.HTTPError as exc:
+        if exc.code in {404, 410}:
+            raise PackageNotFound('Aptoide 精确包名查询返回无包') from exc
+        raise
     data = ((body.get("nodes") or {}).get("meta") or {}).get("data") or {}
     if data.get("package") != package:
         raise ValueError("Aptoide 未找到精确包名")
@@ -199,5 +209,7 @@ def download_and_install_aptoide(package_name, on_progress=None, cancelled=None)
             return {"ok": ok, "code": "APTOIDE_INSTALLED" if ok else "APTOIDE_CHECK_FAILED",
                     "message": f"Aptoide：{message}", "store": data["store"]["name"],
                     "version": data["file"].get("vername"), "file_count": len(paths)}
+    except PackageNotFound as exc:
+        return {'ok':False,'code':'APTOIDE_NOT_FOUND','message':str(exc)}
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         return {**failure, "message": f"Aptoide：{exc}"}

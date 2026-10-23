@@ -15,6 +15,13 @@ def isolate_gui_settings(monkeypatch, tmp_path):
     # credential so batch workflows can exercise their validation path.
     monkeypatch.setattr(gui, "DEFAULT_ASANA_PAT", "test-pat")
 
+    # Routine GUI scenarios must not call live Asana or start ADB monitors.
+    # Dedicated blacklist and process-watch suites verify those components.
+    client = MagicMock()
+    client.stories.get_stories_for_task.return_value = []
+    monkeypatch.setattr(gui, "build_asana_client", MagicMock(return_value=client))
+    monkeypatch.setattr(gui, "ProcessWatch", MagicMock())
+
     original_load = gui.load_gui_settings
     original_save = gui.save_gui_settings
 
@@ -40,6 +47,21 @@ def isolate_gui_settings(monkeypatch, tmp_path):
     # Keep existing GUI tests on the ordinary Google Play route. Dedicated
     # tests below cover the G99/no-GMS branch explicitly.
     monkeypatch.setattr(gui, "get_connected_device_profile", lambda: {})
+    # Ordinary GUI flow tests must not inspect/tap the operator's real screen.
+    # The notification→guest integration test supplies explicit UI snapshots.
+    monkeypatch.setattr(gui, "dismiss_safe_interrupting_dialog", lambda: {
+        "dismissed": False, "code": "NO_SAFE_FIRST_RUN_DIALOG",
+    })
+    monkeypatch.setattr(gui, "get_app_bitness", lambda *args, **kwargs: (True, "64位"))
+    # Foreground diagnostics have dedicated mocked-runner tests; unrelated GUI
+    # workflows must not query the operator's connected phone.
+    monkeypatch.setattr(gui, "probe_foreground_state", lambda *args, **kwargs: {
+        "confirmed": True, "status": "target_foreground", "samples": [],
+    })
+    monkeypatch.setattr(gui, "collect_launch_failure_diagnostics", lambda *args, **kwargs: {
+        'status': 'collected', 'device_state': 'device', 'reason_code': 'UNKNOWN',
+        'reason': '测试启动诊断', 'system_events': [], 'time_verified': False,
+    })
     monkeypatch.setattr(gui, "ensure_clash_vpn_connected", lambda **kwargs: {
         "ok": True, "code": "CLASH_VPN_READY", "message": "测试 VPN 已连接",
     })
@@ -219,28 +241,51 @@ class TestResetAutomationFailuresButton:
             assert app._on_reset_automation_failed_tasks() is False
         reset.assert_not_called()
 
-    def test_reset_targets_only_selected_rows(self):
+    @pytest.mark.parametrize("selection", [("row",), ()])
+    def test_reset_targets_all_retryable_rows_regardless_of_selection(self, selection):
         from dataclasses import replace
         app = self._app()
         app._precheck_tasks["other"] = replace(app._precheck_tasks["row"], gid="other", package_name="com.other")
+        app.precheck_task_tree.selection.return_value = selection
         app.precheck_task_tree.get_children.return_value = ["row", "other"]
         app.precheck_task_tree.item.side_effect = lambda item, *args: (1, "com."+item, "", "自动化失败")
+        result = {"reset_gids": {"failed"}, "reset_errors": [], "reset_skipped": 0}
+        with patch("gui.private_feature_enabled", return_value=True), \
+             patch("gui.messagebox.askyesno", return_value=True) as confirm, \
+             patch("gui.build_asana_client"), \
+             patch("gui.reset_automation_failed_tasks_for_date", return_value=result) as reset, \
+             patch("gui.threading.Thread", ImmediateThread):
+            assert app._on_reset_automation_failed_tasks()
+        assert reset.call_args.args[2] == {"failed", "other"}
+        assert "全部 2 个可重试任务" in confirm.call_args.args[1]
+        app.precheck_task_tree.selection.assert_not_called()
+
+    def test_bulk_reset_excludes_completed_and_nonretryable_rows(self):
+        from dataclasses import replace
+        app = self._app()
+        app.precheck_task_tree.selection.return_value = ()
+        for row, status, completed in [
+            ("completed", "待人工检查", True),
+            ("success", "聚合适配成功", False),
+            ("blocked", "已加黑", False),
+            ("unsupported", "暂不适配", False),
+        ]:
+            app._precheck_tasks[row] = replace(
+                app._precheck_tasks["row"], gid=row,
+                workflow_status=status, completed=completed,
+            )
+        app.precheck_task_tree.get_children.return_value = list(app._precheck_tasks)
+        app.precheck_task_tree.item.side_effect = lambda row, *args: (
+            1, "com." + row, "", app._precheck_tasks[row].workflow_status,
+        )
         result = {"reset_gids": {"failed"}, "reset_errors": [], "reset_skipped": 0}
         with patch("gui.private_feature_enabled", return_value=True), \
              patch("gui.messagebox.askyesno", return_value=True), \
              patch("gui.build_asana_client"), \
              patch("gui.reset_automation_failed_tasks_for_date", return_value=result) as reset, \
              patch("gui.threading.Thread", ImmediateThread):
-            assert app._on_reset_automation_failed_tasks()
+            assert app._on_reset_automation_failed_tasks() is True
         assert reset.call_args.args[2] == {"failed"}
-
-    def test_reset_requires_selection_and_never_falls_back_to_whole_list(self):
-        app = self._app()
-        app.precheck_task_tree.selection.return_value = ()
-        with patch("gui.private_feature_enabled", return_value=True), \
-             patch("gui.reset_automation_failed_tasks_for_date") as reset:
-            assert app._on_reset_automation_failed_tasks() is False
-        reset.assert_not_called()
 
     def test_service_error_restores_buttons_and_does_not_change_rows(self):
         app = self._app()
@@ -280,7 +325,7 @@ class TestResetAutomationFailuresButton:
             assert [t.gid for _row, t in queue] == ["reset"]
             assert "reset" in app._precheck_new_task_gids
             assert [t.gid for _row, t in app._automation_eligible_precheck_tasks({"is_g99": False})] == ["reset"]
-            assert app._precheck_reset_failed_btn.cget("text") == "重置为待处理"
+            assert app._precheck_reset_failed_btn.cget("text") == "全部重置为待处理"
         finally:
             root.destroy()
 
@@ -1079,7 +1124,7 @@ class TestGooglePlayPrecheckActions:
                 device_profile=profile,
             )
 
-        assert result == expected
+        assert result == {**expected, 'play_download_unavailable': True}
         apkcombo_precheck.assert_called_once_with(
             "com.g99.game", device_profile=profile
         )
@@ -1745,7 +1790,8 @@ class TestAutomationBatchActions:
         finally:
             root.destroy()
 
-    def test_mandatory_google_login_is_finalized_during_launch_precheck(self):
+    @pytest.mark.parametrize("login_code", ["GOOGLE_LOGIN_REQUIRED", "GOOGLE_LOGIN_REVIEW"])
+    def test_google_login_is_manual_review_without_backend_submission(self, login_code):
         root = tk.Tk()
         try:
             from gui import APKToolApp
@@ -1758,7 +1804,7 @@ class TestAutomationBatchActions:
                 }
                 login_result = {
                     "ok": False,
-                    "code": "GOOGLE_LOGIN_REQUIRED",
+                    "code": login_code,
                     "message": "应用只能通过 Google 登录进入，未发现免登录入口",
                 }
                 backend = {"ok": True, "code": "PRECHECK_BLACKLIST_SUBMITTED"}
@@ -1775,11 +1821,28 @@ class TestAutomationBatchActions:
                     result = app._launch_check_after_install(source, 20)
 
                 launch.assert_called_once()
-                submit.assert_called_once()
-                assert result["code"] == "GOOGLE_LOGIN_REQUIRED"
+                submit.assert_not_called()
+                assert result["code"] == "GOOGLE_LOGIN_REVIEW"
                 assert result["continue_adaptation"] is False
-                assert result["backend_blacklist"] == backend
-                assert APKToolApp._precheck_task_status_for_result(result) == "已加黑(后台)"
+                assert "backend_blacklist" not in result
+                assert APKToolApp._precheck_task_status_for_result(result) == "Google登录待人工确认"
+        finally:
+            root.destroy()
+
+    def test_unresolved_login_entry_does_not_submit_blacklist(self):
+        root = tk.Tk()
+        try:
+            from gui import APKToolApp
+            app = APKToolApp(root)
+            source = {"package_name": "com.meta.inno.sticker", "install_result": {"ok": True}}
+            review = {"ok": False, "code": "LOGIN_ENTRY_REVIEW", "message": "游客入口暂不可点击"}
+            with patch("gui.run_app_launch_precheck", return_value=review), \
+                 patch.object(app, "_submit_precheck_blacklist") as submit:
+                result = app._launch_check_after_install(source, 20)
+            submit.assert_not_called()
+            assert result["code"] == "LOGIN_ENTRY_REVIEW"
+            assert result["continue_adaptation"] is False
+            assert app._precheck_task_status_for_result(result) == "登录入口待复检"
         finally:
             root.destroy()
 
@@ -2191,6 +2254,42 @@ class TestAutomationBatchActions:
             "非游戏参数为空，暂不适配", "#ef6c00"
         )
 
+    @pytest.mark.parametrize("backend_ok", [True, False])
+    def test_high_download_unity_empty_result_writes_same_note_to_asana_and_backend(self, backend_ok):
+        import threading
+        from gui import APKToolApp
+
+        app = object.__new__(APKToolApp)
+        app._automation_fields = {"应用类型": "Unity", "最终判断": "",
+                                  "归因平台": "AppsFlyer, Adjust",
+                                  "_google_play_installs": 1000000}
+        app._automation_current_package_name = lambda: "com.solitaire.cozy.nest.quilt.memory"
+        app._automation_stop_event = threading.Event()
+        app._automation_precheck_item_id = ""
+        app._automation_log = app._automation_set_status = MagicMock()
+        app._safe_after = lambda _delay, callback, *args: callback(*args)
+        app._automation_fill_asana_sync = MagicMock()
+        app._automation_comment_business_outcome = MagicMock()
+        app._automation_clear_inferred_backend_sync = MagicMock(return_value={
+            "ok": backend_ok, "code": "BACKEND_PROTECTION_FAILED", "message": "backend result"})
+        app._automation_write_sheet_outcome_sync = MagicMock()
+        app._automation_mark_failed = app._automation_comment_failure = MagicMock()
+        note = "聚合类型识别为空（下载量已经超过100w），暂不适配"
+
+        assert app._automation_complete_non_game_empty_detection_sync(note) is False
+        app._automation_fill_asana_sync.assert_called_once_with(
+            allow_missing_aggregation=True, terminal_note=note)
+        app._automation_clear_inferred_backend_sync.assert_called_once_with(note=note)
+        if backend_ok:
+            assert app._automation_task_outcome == "not_adapted"
+            assert app._automation_comment_business_outcome.call_args.args[0] == "AGGREGATION_TYPE_EMPTY_NOT_ADAPTED"
+            assert app._automation_comment_business_outcome.call_args.args[1].startswith(note)
+            app._automation_write_sheet_outcome_sync.assert_called_once_with("not_adapted", note)
+        else:
+            app._automation_comment_business_outcome.assert_not_called()
+            app._automation_write_sheet_outcome_sync.assert_not_called()
+            assert app._automation_mark_failed.called
+
     def test_single_extract_unknown_attribution_fills_asana_and_skips_replay(self):
         root = tk.Tk()
         try:
@@ -2299,7 +2398,10 @@ class TestAutomationBatchActions:
                 submit.assert_called_once_with()
                 replay.assert_called_once_with()
                 assert comment_success.call_count == 1, app.automation_log_text.get("1.0", tk.END)
-                comment_success.assert_called_once_with(replay_result)
+                recorded = comment_success.call_args.args[0]
+                assert all(recorded[key] == value for key, value in replay_result.items())
+                assert 'replay_timing' in recorded
+                assert recorded['prior_display_evidence'] == []
                 log = app.automation_log_text.get("1.0", tk.END)
                 assert "高置信度且参数校验通过" in log
                 assert "[1/3] 回填 Asana 描述" in log
@@ -2703,6 +2805,44 @@ class TestAutomationBatchActions:
         finally:
             root.destroy()
 
+    def test_notification_then_guest_entry_precedes_admob_detection(self, tmp_path):
+        root = tk.Tk()
+        try:
+            from gui import APKToolApp
+            from adb_pusher import dismiss_safe_interrupting_dialog
+            config = tmp_path / "config.json"
+            config.write_text('{"data": [{}]}')
+            (tmp_path / "zygote_build.sh").write_text("#!/bin/sh\n")
+            app = APKToolApp(root)
+            app.automation_package_var.set("com.meta.inno.sticker")
+            app.automation_appid_var.set("test-app-id")
+            app.config_path_var.set(str(config))
+            app.work_dir_var.set(str(tmp_path))
+            def node(text):
+                return {"text": text, "enabled": True, "bounds": "[30,400][250,460]"}
+            deny, guest = node("Don't allow"), node("Log in as guest")
+            screens = [[node("Allow notifications: send you notifications"), deny],
+                       [node("Continue with Google"), guest]]
+            detected = {"ok": True, "最终判断": "admob聚合（自动化检测确认）",
+                        "归因平台": "Adjust", "插屏聚合id": "ca-app-pub-1710697774717409/2895043681"}
+            with patch("gui.get_app_uid", return_value=(True, "10123")), \
+                 patch("gui.get_app_bitness", return_value=(True, "64位")), \
+                 patch("gui.clear_logcat_buffer"), \
+                 patch("gui.dismiss_safe_interrupting_dialog", wraps=dismiss_safe_interrupting_dialog) as dialogs, \
+                 patch("adb_pusher.collect_device_ui_nodes", side_effect=screens), \
+                 patch("adb_pusher._tap_ui_node", return_value=True) as taps, \
+                 patch("gui.PackageRuntimeMonitor") as runtime, \
+                 patch.object(app, "_automation_device_health_sync", return_value=MagicMock(ok=True, checks=[])), \
+                 patch.object(app, "_automation_run_command_sync"), \
+                 patch.object(app, "_automation_extract_logcat_fields", side_effect=[{"ok": True, "最终判断": ""}, detected]):
+                runtime.return_value.poll.return_value = {"ok": True}
+                result = app._automation_prepare_detection_sync()
+            assert result == detected
+            assert dialogs.call_count == 2
+            assert taps.call_args_list == [call(deny), call(guest)]
+        finally:
+            root.destroy()
+
     def test_batch_preparation_relaunches_once_when_first_pid_is_not_confirmed(
         self, tmp_path
     ):
@@ -3035,8 +3175,8 @@ class TestAutomationBatchActions:
                 app._set_precheck_task_status(item_id, "安装失败")
 
                 with patch("gui.is_package_installed", return_value=False), \
-                     patch(
-                         "gui.download_and_install_apkcombo",
+                     patch.object(
+                         app, "_download_third_party_package",
                          return_value={"ok": True, "code": "APKCOMBO_INSTALLED"},
                      ) as install:
                     prepared = app._automation_prepare_g99_task_sync(
@@ -3119,8 +3259,8 @@ class TestAutomationBatchActions:
                 app._set_precheck_task_status(item_id, status)
 
                 with patch("gui.is_package_installed", return_value=True), \
-                     patch(
-                         "gui.download_and_install_apkcombo",
+                     patch.object(
+                         app, "_download_third_party_package",
                          return_value={"ok": True, "code": "APKCOMBO_INSTALLED"},
                      ) as install:
                     prepared = app._automation_prepare_g99_task_sync(
@@ -3134,7 +3274,8 @@ class TestAutomationBatchActions:
                     "com.g99.reinstall",
                     on_progress=install.call_args.kwargs["on_progress"],
                     force_reinstall=True,
-                    allow_browser_fallback=False,
+                    cancelled=install.call_args.kwargs["cancelled"],
+                    automatic=True,
                 )
         finally:
             root.destroy()
@@ -5452,6 +5593,32 @@ class TestSuspectedWhitePackageRule:
 
         assert result["code"] == "AGGREGATION_TYPE_EMPTY"
 
+    def test_rejected_placeholders_with_low_downloads_become_white_package(self):
+        app = self._app()
+        detection = {
+            "ok": False,
+            "code": "AGGREGATION_RESULT_INCOMPLETE",
+            "message": "已检测到聚合参数，但综合检测结果未完整输出，需要人工确认",
+            "fields": {
+                "应用类型": "Native",
+                "最终判断": "",
+                "_symbolic_ad_ids_rejected": True,
+                "_detection_retry_exhausted": True,
+                "SDK列表": [{"名称": "IronSource", "key": ""}],
+                "归因平台": "AppsFlyer, Adjust",
+            },
+        }
+        with patch(
+            "gui.fetch_google_play_install_count",
+            return_value={"ok": True, "installs": 1000, "display": "1K+"},
+        ):
+            result = app._automation_apply_suspected_white_package_rule_sync(detection)
+
+        assert result["code"] == "SUSPECTED_WHITE_PACKAGE"
+        assert "疑似白包，暂不适配" in result["message"]
+        assert result["fields"]["最终判断"] == ""
+        assert not result["fields"].get("_aggregation_type_inferred")
+
     def test_native_with_max_key_is_not_white_package_even_at_low_downloads(self):
         app = self._app()
         detection = {
@@ -5551,7 +5718,7 @@ class TestSuspectedWhitePackageRule:
         assert result["code"] == "AGGREGATION_TYPE_EMPTY"
         assert result["fields"]["_google_play_installs_text"] == "180,000+"
         assert result["message"] == (
-            "聚合类型识别为空\nGoogle Play下载量：18w+"
+            "聚合类型识别为空（下载量已经超过18w），暂不适配"
         )
 
     def test_failed_inferred_ironsource_rechecks_and_becomes_white_package(self):
@@ -5743,7 +5910,7 @@ class TestSuspectedWhitePackageRule:
 
         assert result["code"] == "AGGREGATION_TYPE_EMPTY"
         assert result["message"] == (
-            "聚合类型识别为空\nGoogle Play下载量：50000w+"
+            "聚合类型识别为空（下载量已经超过50000w），暂不适配"
         )
 
     def test_white_package_submits_backend_note_and_marks_not_adapted(self):
@@ -6098,6 +6265,46 @@ def test_batch_unverified_replay_defers_once_then_needs_review():
     assert app._automation_handle_unverified_replay(replay) is True
     assert app._automation_comment_review.call_args.args[0] == "REPLAY_UNVERIFIED"
     assert app._automation_comment_failure.call_count == 1
+
+
+@pytest.mark.parametrize('failure_code,verdict', [
+    ('APP_RUNTIME_INJECTION_FAILED', 'AdMob聚合'),
+    ('SDK_INITIALIZATION_NOT_READY', 'LevelPlay聚合'),
+])
+def test_gma_incompatibility_stops_rotation_and_enters_review_without_losing_fields(failure_code, verdict):
+    import threading
+    from gui import APKToolApp
+
+    app = object.__new__(APKToolApp)
+    fields = {"最终判断": verdict, "插屏聚合id": "inter-1, inter-2"}
+    app._automation_fields = dict(fields)
+    app._automation_replay_id_candidates = {"interstitial": ("inter-1", "inter-2")}
+    app._automation_stop_event = threading.Event()
+    replay = {
+        "ok": False, "code": failure_code,
+        "message": "AdMob load() 调用与目标 SDK 不兼容（NoSuchMethodError）",
+        "interstitial": {"required": True, "displayed": False,
+                         "request_observed": True, "errors": ["广告加载或展示失败"]},
+        "rewarded": {"required": False, "displayed": False},
+    }
+    app._automation_replay_sync = MagicMock(return_value=replay)
+    app._automation_report_event = MagicMock()
+    app._automation_current_package_name = MagicMock(return_value="com.demo")
+    app._automation_comment_failure = MagicMock()
+    app._automation_comment_review = MagicMock()
+    app._safe_after = lambda _delay, callback, *args: callback(*args)
+    app._automation_log = MagicMock()
+
+    result = app._automation_replay_with_id_rotation_sync()
+
+    assert all(result[key] == value for key, value in replay.items())
+    assert 'replay_timing' in result
+    app._automation_replay_sync.assert_called_once()
+    assert app._automation_handle_unverified_replay(result) is False
+    assert app._automation_handle_replay_environment(result) is True
+    assert app._automation_comment_review.call_args.args[0] == "REPLAY_ENVIRONMENT_REVIEW"
+    app._automation_comment_failure.assert_not_called()
+    assert app._automation_fields == fields
 
 
 def test_replay_rotation_preserves_untriggered_result():

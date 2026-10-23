@@ -2703,6 +2703,19 @@ class TestEndToEndSync:
         mock_gs.spreadsheets.return_value.values.return_value.update.assert_not_called()
 
 
+def test_high_download_empty_outcome_restores_terminal_and_backend_status():
+    story = {
+        'resource_subtype': 'comment_added',
+        'text': '【APK Tool 自动化适配：AGGREGATION_TYPE_EMPTY_NOT_ADAPTED】\n聚合类型识别为空（下载量已经超过100w），暂不适配\n后台：已提交同一备注并回读确认',
+    }
+    assert classify_precheck_workflow_status([story]) == ("聚合类型识别为空，暂不适配", True)
+    stages = classify_precheck_workflow_stages([story])
+    assert stages.final_business_status == "聚合类型识别为空，暂不适配"
+    assert stages.backend_submission_status == "提交成功"
+    assert stages.interstitial_replay_status == "未执行"
+    assert stages.rewarded_replay_status == "未执行"
+
+
 def test_non_game_empty_outcome_restores_terminal_status_without_claiming_backend_success():
     from auto_asana.main import classify_precheck_workflow_stages
     stages = classify_precheck_workflow_stages([{

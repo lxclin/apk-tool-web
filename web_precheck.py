@@ -22,6 +22,7 @@ from automation_adaptation import (
 )
 from workflow_engine import (
     needs_precheck_backend_submission,
+    normalize_login_review_result,
     precheck_comment_result,
     should_install_after_precheck,
 )
@@ -92,6 +93,7 @@ def run_web_precheck(
             on_progress("正在打开并识别 Google Play 页面...")
         result = run_google_play_precheck(value, verify_apkcombo=True)
 
+    result = normalize_login_review_result(result)
     if needs_precheck_backend_submission(result):
         if on_progress:
             on_progress("检测到终止预检结论，正在提交后台并刷新缓存...")
@@ -128,6 +130,7 @@ def run_web_precheck(
             )
             result = {**result, "launch_result": launch_result}
 
+    result = normalize_login_review_result(result)
     comment_status = {
         "attempted": False,
         "created": False,

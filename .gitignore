@@ -20,6 +20,8 @@ dist/
 
 # Runtime logs
 *.log
+log_delivery/
+received_logs/
 crash-export-*/
 crash-export-*.tar.gz
 
@@ -30,6 +32,7 @@ android/share-receiver/debug.keystore
 gui_settings.json
 automation_checkpoint.json
 automation_reports/
+automation_logs/
 .apk-tool-owner/
 apk-tool-license*.json
 ed25519-private.pem
@@ -59,3 +62,11 @@ diagnostics/
 *_export/
 *_export_*/
 *_export*.zip
+admob_compatibility_pending.json
+
+# Local process lifecycle observations
+process_watch/
+
+# Local APK exports and business investigation artifacts
+extracted-apks/
+outputs/

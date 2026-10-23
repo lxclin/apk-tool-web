@@ -20,11 +20,15 @@ THIRD_PARTY_RETRY_STATUSES = frozenset({
     "APKCombo待确认", "APKCombo有包", "APKPure待确认", "Aptoide待确认", "第三方下载待确认",
 })
 DOWNLOAD_MODES = {
-    "fallback": "自动兜底：Aptoide → APKPure → APKCombo",
+    "fallback": "自动兜底：Aptoide → APKPure（APKCombo暂时停用）",
     "aptoide": "仅 Aptoide",
     "apkpure": "仅 APKPure",
     "apkcombo": "仅 APKCombo",
 }
+
+# Explicit operational policy, not a package-level inference from TLS errors.
+# Keep manual APKCombo access available for diagnostics and future recovery.
+FALLBACK_DISABLED_PROVIDERS = {'apkcombo': '站点持续不可用，2026-10-22起暂时退出自动兜底'}
 
 
 def third_party_download_result(package_name):
@@ -49,7 +53,7 @@ def apkcombo_recovery_candidate(task, status):
 def download_and_install_third_party(
     package_name, *, mode="fallback", on_progress=None, cancelled=None,
     force_reinstall=False, apkcombo_installer=None, apkpure_installer=None,
-    aptoide_installer=None,
+    aptoide_installer=None, disabled_fallback_providers=None,
 ):
     """One policy for all desktop third-party installation entry points."""
     if mode not in DOWNLOAD_MODES:
@@ -57,7 +61,11 @@ def download_and_install_third_party(
     combo = apkcombo_installer or download_and_install_apkcombo
     pure = apkpure_installer or download_and_install_apkpure
     aptoide = aptoide_installer or download_and_install_aptoide
-    providers = ("aptoide", "apkpure", "apkcombo") if mode == "fallback" else (mode,)
+    disabled = dict(FALLBACK_DISABLED_PROVIDERS if disabled_fallback_providers is None
+                    else disabled_fallback_providers) if mode == 'fallback' else {}
+    providers = tuple(p for p in ('aptoide', 'apkpure', 'apkcombo') if p not in disabled) if mode == 'fallback' else (mode,)
+    if mode == 'fallback' and on_progress and disabled:
+        on_progress('自动兜底停用渠道：' + '；'.join(f'{p}：{reason}' for p, reason in disabled.items()))
     attempts = []
     for provider in providers:
         if cancelled and cancelled():
@@ -76,18 +84,24 @@ def download_and_install_third_party(
                 result = installer(package_name, on_progress=on_progress, cancelled=cancelled)
         except Exception as exc:
             result = {"ok": False, "message": f"{provider} 下载异常：{exc}"}
-        attempts.append({"provider": provider, "ok": bool(result.get("ok")), "message": result.get("message", "")})
+        attempts.append({"provider": provider, "ok": bool(result.get("ok")),
+                         "code": result.get('code', ''), "message": result.get("message", "")})
         if result.get("ok"):
-            return {**result, "provider": provider, "download_attempts": attempts}
+            return {**result, "provider": provider, "download_attempts": attempts,
+                    'providers_checked': [a['provider'] for a in attempts], 'providers_disabled': disabled}
         if cancelled and cancelled():
             return {"ok": False, "code": "DOWNLOAD_CANCELLED", "message": "用户已停止下载", "download_attempts": attempts}
         if mode == "fallback" and provider != providers[-1] and on_progress:
             next_provider = providers[providers.index(provider) + 1]
             on_progress(f"{provider} 未成功：{result.get('message', '')}；切换到 {next_provider}...")
     return {
-        "ok": False, "code": "THIRD_PARTY_CHECK_FAILED",
+        "ok": False, "code": ("THIRD_PARTY_NOT_FOUND" if mode == 'fallback' and len(attempts) >= 2
+            and all(a['code'] == {'aptoide':'APTOIDE_NOT_FOUND','apkpure':'APKPURE_NOT_FOUND',
+                                'apkcombo':'APKCOMBO_NOT_FOUND'}[a['provider']] for a in attempts)
+            else "THIRD_PARTY_CHECK_FAILED"),
         "message": "；".join(f"{attempt['provider']}：{attempt['message']}" for attempt in attempts),
         "download_mode": mode, "download_attempts": attempts,
+        'providers_checked': [a['provider'] for a in attempts], 'providers_disabled': disabled,
     }
 
 
@@ -98,6 +112,7 @@ def download_and_install_apkpure(package_name, on_progress=None, cancelled=None)
     if not package_name:
         return {**failure, "message": "无效包名"}
     errors = []
+    missing_formats = []
     for kind in ("XAPK", "APK"):
         if cancelled and cancelled():
             return {**failure, "message": "用户已停止 APKPure 重试"}
@@ -145,9 +160,13 @@ def download_and_install_apkpure(package_name, on_progress=None, cancelled=None)
                 }
         except urllib.error.HTTPError as exc:
             errors.append(f"{kind}: HTTP {exc.code}")
+            if exc.code in {404, 410}:
+                missing_formats.append(kind)
             if exc.code not in {404, 410}:
                 break
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             errors.append(f"{kind}: {exc}")
             break
+    if missing_formats == ['XAPK', 'APK']:
+        return {'ok':False,'code':'APKPURE_NOT_FOUND','message':'APKPure 的 APK/XAPK 均明确返回无包（404/410）'}
     return {**failure, "message": "APKPure 下载未成功，保留待确认；" + "；".join(errors)}

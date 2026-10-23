@@ -80,8 +80,9 @@ def test_untriggered_replay_is_review_not_adaptation_failure():
         [{"package_name": "com.demo", "state": "review", "reason": result["aggregation_reason"]}],
         [],
     )
-    assert "1个待人工验证" in summary
-    assert "com.demo：广告未触发，待人工验证" in summary
+    assert "待人工验证" not in summary
+    assert "com.demo" not in summary
+    assert "0个聚合适配问题" in summary
 
 
 def test_single_format_replay_success_counts_as_aggregation_success():
@@ -359,6 +360,34 @@ def test_render_matches_requested_layout():
         "完成1个动作适配\n"
         "com.success\n"
     )
+
+
+def test_render_sorts_reason_categories_by_count_with_stable_ties():
+    issues = []
+    for reason, count in [
+        ("全网无包，暂不适配", 2),
+        ("疑似白包，暂不适配", 3),
+        ("未识别出聚合类型和广告id，暂不适配", 2),
+        ("网络问题，暂不适配", 2),
+    ]:
+        issues.extend(
+            {"package_name": f"com.demo.{len(issues)}.{index}",
+             "state": "not_adapted", "reason": reason}
+            for index in range(count)
+        )
+    issues.extend(
+        {"package_name": f"com.iap.{index}", "state": "blacklist",
+         "reason": "应用内购，无广告，加黑"}
+        for index in range(2)
+    )
+
+    text = render_daily_summary(date(2026, 10, 15), [], issues, [])
+
+    assert (
+        "11个聚合适配问题:9个暂不适配，其中3个疑似白包、2个全网无包、"
+        "2个未识别聚合类型或广告ID、2个网络问题；"
+        "2个加黑，其中2个应用内购无广告"
+    ) in text
 
 
 def test_render_includes_action_issue_section_after_action_successes():

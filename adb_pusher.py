@@ -15,9 +15,40 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import glob
+from contextvars import ContextVar
+from contextlib import contextmanager
+
+_bound_device_serial = ContextVar('apk_tool_bound_device_serial', default=None)
+
+
+@contextmanager
+def bound_adb_serial(serial):
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]+', serial):
+        raise ValueError('设备序列号无效')
+    token = _bound_device_serial.set(serial)
+    try:
+        yield
+    finally:
+        _bound_device_serial.reset(token)
+
+
+def _adb_prefix(adb):
+    serial = _bound_device_serial.get()
+    return [adb, '-s', serial] if serial else [adb]
 
 from crash_rules import classify_crash_log
 from mediation_config import supplement_family_config
+from admob_assets import supplement_admob_assets
+from admob_preferences import supplement_admob_preferences
+from max_preferences import supplement_max_preferences
+from tradplus_fields import supplement_tradplus_fields
+from recognition_rules import rule_identity
+from max_log_events import (parse_max_log_event, extract_max_runtime_ad_unit_ids,
+                            unity_max_replaces_failed_levelplay)
+from ad_unit_validation import normalize_ad_unit_id, ADMOB_UNIT
+from apk_mediation_probe import probe_installed_apk, apply_topon_preset_candidates
+from automation_timing import operation_budget, operation_timeout, precheck_timeout_result
+from workflow_engine import google_login_screen
 
 DEFAULT_KEEP_THIRD_PARTY_PACKAGES = [
     "com.apktool.sharereceiver",
@@ -276,8 +307,10 @@ def _apkcombo_fetch_text(
     if data is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     request = urllib.request.Request(url, data=data, headers=headers)
+    started = time.monotonic()
+    timeout = operation_timeout(max(1, timeout_seconds))
     try:
-        response = urllib.request.urlopen(request, timeout=max(1, timeout_seconds))
+        response = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         # APKCombo uses HTTP 404 together with a meaningful HTML body for an
         # app detail that exists but has no downloadable artifact.
@@ -288,6 +321,12 @@ def _apkcombo_fetch_text(
             raise
         charset = exc.headers.get_content_charset() or "utf-8"
         return raw.decode(charset, errors="replace"), exc.geturl()
+    except urllib.error.URLError as exc:
+        from apkcombo_transport import is_tls_failure, fetch_with_curl
+        remaining = timeout - (time.monotonic() - started)
+        if not is_tls_failure(exc) or remaining <= 0.5:
+            raise
+        return fetch_with_curl(url, headers, timeout_seconds=remaining, data=data)
     with response:
         raw = response.read()
         charset = response.headers.get_content_charset() or "utf-8"
@@ -297,6 +336,14 @@ def _apkcombo_fetch_text(
 def _apkcombo_page_says_not_found(html_text: str) -> bool:
     lowered = re.sub(r"\s+", " ", str(html_text or "")).casefold()
     return any(phrase in lowered for phrase in APKCOMBO_NOT_FOUND_TEXTS)
+
+
+def _apkcombo_reject_unavailable_page(text):
+    lowered = str(text or '').casefold()
+    if not lowered.strip() or any(token in lowered for token in (
+        '<title>just a moment', 'cf-chl-', 'cf-challenge', 'verify you are human',
+        'checking your browser', 'captcha', '<title>access denied', '<title>service unavailable')):
+        raise ValueError('APKCombo 页面为空、访问受限或需要验证，尚未确认有无包')
 
 
 def _apkcombo_final_url_matches_package(final_url: str, package_name: str) -> bool:
@@ -375,9 +422,10 @@ def inspect_apkcombo_package(
                 search_url,
                 timeout_seconds=timeout_seconds,
             )
-            if _apkcombo_page_says_not_found(detail_html) or not (
-                _apkcombo_final_url_matches_package(detail_url, package_name)
-            ):
+            _apkcombo_reject_unavailable_page(detail_html)
+            if not _apkcombo_page_says_not_found(detail_html) and not _apkcombo_final_url_matches_package(detail_url, package_name):
+                raise ValueError('APKCombo 未取得精确包名详情或明确无包提示，保留待确认')
+            if _apkcombo_page_says_not_found(detail_html):
                 not_found_result = {
                     "code": "APKCOMBO_NOT_FOUND",
                     "available": False,
@@ -419,6 +467,7 @@ def inspect_apkcombo_package(
                 timeout_seconds=timeout_seconds,
                 referer=detail_url,
             )
+            _apkcombo_reject_unavailable_page(download_html)
             if _apkcombo_page_says_not_found(download_html):
                 not_found_result = {
                     "code": "APKCOMBO_NOT_FOUND",
@@ -489,6 +538,7 @@ def inspect_apkcombo_package(
                     data=form_data,
                     referer=final_download_url,
                 )
+                _apkcombo_reject_unavailable_page(dynamic_html)
                 if _apkcombo_page_says_not_found(dynamic_html):
                     not_found_result = {
                         "code": "APKCOMBO_NOT_FOUND",
@@ -836,7 +886,7 @@ def collect_device_ui_nodes() -> list[dict]:
                 pass
             if attempt >= 1:
                 raise
-            time.sleep(0.5)
+            time.sleep(operation_timeout(0.5))
     if dump_result is None:
         return []
     if dump_result.returncode != 0:
@@ -1407,7 +1457,7 @@ def _android_manifest_dump_candidates() -> list[tuple[str, str]]:
     return candidates
 
 
-def dump_apk_android_manifest(apk_path: str) -> dict:
+def dump_apk_android_manifest(apk_path: str, *, timeout_seconds: float = 30) -> dict:
     """Decode an APK's binary manifest with the locally installed SDK tools."""
     apk_path = os.path.abspath(str(apk_path or ""))
     if not os.path.isfile(apk_path):
@@ -1426,7 +1476,11 @@ def dump_apk_android_manifest(apk_path: str) -> dict:
             "text": "",
         }
     last_error = ""
+    deadline = time.monotonic() + timeout_seconds
     for kind, executable in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         command = (
             [executable, "dump", "xmltree", "--file", "AndroidManifest.xml", apk_path]
             if kind == "aapt2"
@@ -1439,7 +1493,7 @@ def dump_apk_android_manifest(apk_path: str) -> dict:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=30,
+                timeout=remaining,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             last_error = str(exc)
@@ -1595,7 +1649,7 @@ def push_apk_with_acceptance(
 
 
 def _node_label(node: dict) -> str:
-    return (node.get("text") or node.get("content_desc") or "").strip().casefold()
+    return re.sub(r"\s+", " ", str(node.get("text") or node.get("content_desc") or "")).strip().casefold()
 
 
 def _node_center(node: dict) -> tuple[int, int] | None:
@@ -1613,7 +1667,8 @@ def _find_action_node(nodes: list[dict], labels: set[str]) -> dict | None:
     for node in nodes:
         if not node.get("enabled", True):
             continue
-        if _node_label(node) in normalized_labels and _node_center(node) is not None:
+        if any(re.sub(r"\s+", " ", str(node.get(key) or "")).strip().casefold()
+               in normalized_labels for key in ("text", "content_desc")) and _node_center(node) is not None:
             return node
     return None
 
@@ -1679,7 +1734,12 @@ SAFE_FIRST_RUN_CONTEXT_PHRASES = (
     "登录",
     "注册",
 )
-SAFE_FIRST_RUN_ACTION_LABELS = {
+GUEST_LOGIN_LABELS = {
+    "continue as guest", "log in as guest", "login as guest", "sign in as guest",
+    "play as guest", "continue without signing in", "continue without login",
+    "use without an account", "guest", "游客继续", "游客登录", "游客模式", "无需登录",
+}
+SAFE_FIRST_RUN_ACTION_LABELS = GUEST_LOGIN_LABELS | {
     "continue",
     "continue as guest",
     "accept",
@@ -1711,7 +1771,7 @@ GOOGLE_SIGN_IN_REQUIRED_PHRASES = (
     "通过 google 登录",
     "通过google登录",
 )
-LOGIN_BYPASS_LABELS = {
+LOGIN_BYPASS_LABELS = GUEST_LOGIN_LABELS | {
     "continue as guest",
     "continue without signing in",
     "continue without login",
@@ -1924,14 +1984,16 @@ def dismiss_safe_first_run_dialog(nodes: list[dict] | None = None) -> dict:
                 "message": "已在首启语言页选择 English",
             }
 
-    if not any(
+    # Prefer an explicit guest path even when a generic Continue is also visible.
+    guest_node = _find_action_node(nodes, GUEST_LOGIN_LABELS)
+    if guest_node is not None:
+        action_node = guest_node
+    elif not any(
         phrase.casefold() in visible for phrase in SAFE_FIRST_RUN_CONTEXT_PHRASES
     ):
         # Only explicit guest actions are safe without contextual evidence.
         # A generic "Skip" may belong to a rewarded ad and must not be tapped.
-        guest_labels = {
-            "continue as guest", "guest", "游客继续", "游客",
-        }
+        guest_labels = GUEST_LOGIN_LABELS | {"游客"}
         action_node = _find_action_node(nodes, guest_labels)
     else:
         action_node = _find_action_node(nodes, SAFE_FIRST_RUN_ACTION_LABELS)
@@ -1952,10 +2014,11 @@ def dismiss_safe_first_run_dialog(nodes: list[dict] | None = None) -> dict:
         "dismissed": True,
         "code": "SAFE_FIRST_RUN_DIALOG_DISMISSED",
         "message": f"已自动处理首启弹窗：{label or '继续'}",
+        "guest_entry": action_node is guest_node,
     }
 
 
-def detect_mandatory_google_login_screen() -> dict:
+def detect_mandatory_google_login_screen(package_name: str = "") -> dict:
     """Detect an app gate that cannot be passed without Google sign-in.
 
     A Google sign-in button alone is not sufficient: many apps also expose a
@@ -1979,9 +2042,7 @@ def detect_mandatory_google_login_screen() -> dict:
         if str(value or "").strip()
     ]
     visible = "\n".join(labels)
-    has_google_sign_in = any(
-        phrase.casefold() in visible for phrase in GOOGLE_SIGN_IN_REQUIRED_PHRASES
-    )
+    has_google_sign_in = google_login_screen(visible)
     if not has_google_sign_in:
         return {
             "required": False,
@@ -1989,17 +2050,47 @@ def detect_mandatory_google_login_screen() -> dict:
             "message": "未发现强制 Google 登录页面",
         }
 
-    bypass_node = _find_action_node(nodes, LOGIN_BYPASS_LABELS)
-    if bypass_node is not None:
+    # A disabled/unlocatable guest label still disproves "no bypass". Do not
+    # blacklist merely because a button cannot currently be tapped.
+    if any(re.sub(r"\s+", " ", label) in LOGIN_BYPASS_LABELS for label in labels):
         return {
             "required": False,
             "code": "GOOGLE_LOGIN_HAS_BYPASS",
             "message": "页面提供免登录入口，继续自动化适配",
         }
+    # Flutter/custom UI can expose Google but omit the guest control in XML.
+    # Confirm the visual screen before allowing a destructive terminal result.
+    try:
+        with operation_budget(8):
+            if package_name:
+                from foreground_state import read_foreground_sample
+                def focused():
+                    return read_foreground_sample(
+                        lambda args: _run_adb(args, timeout=operation_timeout(2)).stdout,
+                        package_name,
+                    ).get("status") == "target_foreground"
+                if not focused():
+                    return {"required": False, "code": "GOOGLE_LOGIN_UNVERIFIED",
+                            "message": "目标应用前台未确认，登录入口待复检"}
+            visual_text = collect_device_ocr_text()
+            if package_name and not focused():
+                visual_text = ""
+    except (OSError, subprocess.SubprocessError):
+        visual_text = ""
+    visual_labels = [re.sub(r"\s+", " ", line).strip().casefold()
+                     for line in visual_text.splitlines() if line.strip()]
+    visual = "\n".join(visual_labels)
+    if any(re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", visual)
+           for label in LOGIN_BYPASS_LABELS):
+        return {"required": False, "code": "GOOGLE_LOGIN_HAS_BYPASS",
+                "message": "截图发现免登录入口；界面节点未完整暴露，需进入后再检测聚合参数"}
+    if not visual or not google_login_screen(visual):
+        return {"required": False, "code": "GOOGLE_LOGIN_UNVERIFIED",
+                "message": "登录页视觉确认不可用或界面已变化，不能判定无免登录入口，待复检"}
     return {
         "required": True,
         "code": "GOOGLE_LOGIN_REQUIRED",
-        "message": "应用只能通过 Google 登录进入，未发现游客、跳过或稍后入口",
+        "message": "检测到 Google 登录页，当前未确认可用免登录入口，需要人工确认",
         "evidence": next(
             (
                 label
@@ -2415,8 +2506,9 @@ class PackageRuntimeMonitor:
         if evidence["crashed"]:
             return {
                 "ok": False,
-                "code": "APP_CRASHED",
-                "message": "包体在自动化检测过程中闪退，暂不适配",
+                "code": "INJECTION_NETWORK_REVIEW" if evidence.get('injected_network_failure') else "APP_CRASHED",
+                "message": ("注入模块网络请求线程崩溃，需检查联网权限及注入兼容性，待复检"
+                            if evidence.get('injected_network_failure') else "包体在自动化检测过程中闪退，暂不适配"),
                 **evidence,
             }
 
@@ -2519,6 +2611,7 @@ def run_app_launch_precheck(
         seen_running = False
         consecutive_missing = 0
         mandatory_google_login_hits = 0
+        login_review = None
         ui_inspection_disabled = False
         while time.monotonic() < deadline:
             running = _is_app_process_running(package_name)
@@ -2533,8 +2626,8 @@ def run_app_launch_precheck(
                     if evidence["crashed"]:
                         return {
                             "ok": False,
-                            "code": "APP_CRASHED",
-                            "message": "包体闪退，暂不适配",
+                            "code": "INJECTION_NETWORK_REVIEW" if evidence.get("injected_network_failure") else "APP_CRASHED",
+                            "message": "注入模块网络请求线程崩溃，待复检" if evidence.get("injected_network_failure") else "包体闪退，暂不适配",
                             **evidence,
                         }
                     message = (
@@ -2559,6 +2652,7 @@ def run_app_launch_precheck(
             )
             if dialog_result.get("dismissed"):
                 mandatory_google_login_hits = 0
+                login_review = None
                 if on_progress:
                     on_progress(str(dialog_result.get("message") or "已处理首启弹窗"))
             elif dialog_result.get("code") == "UI_READ_FAILED":
@@ -2569,16 +2663,16 @@ def run_app_launch_precheck(
             elif ui_inspection_disabled:
                 mandatory_google_login_hits = 0
             else:
-                login_gate = detect_mandatory_google_login_screen()
+                login_gate = detect_mandatory_google_login_screen(package_name)
                 if login_gate.get("required"):
                     mandatory_google_login_hits += 1
                     if mandatory_google_login_hits >= 2:
                         return {
                             "ok": False,
-                            "code": "GOOGLE_LOGIN_REQUIRED",
+                            "code": "GOOGLE_LOGIN_REVIEW",
                             "message": str(
                                 login_gate.get("message")
-                                or "应用只能通过 Google 登录进入"
+                                or "检测到 Google 登录页，需要人工确认免登录入口"
                             ),
                             "summary": str(
                                 login_gate.get("evidence")
@@ -2587,6 +2681,9 @@ def run_app_launch_precheck(
                         }
                 else:
                     mandatory_google_login_hits = 0
+                    login_review = (login_gate if login_gate.get("code") in {
+                        "GOOGLE_LOGIN_UNVERIFIED", "GOOGLE_LOGIN_HAS_BYPASS"
+                    } else None)
 
             if on_progress:
                 remaining = max(0, int(deadline - time.monotonic()))
@@ -2599,8 +2696,8 @@ def run_app_launch_precheck(
         if evidence["crashed"]:
             return {
                 "ok": False,
-                "code": "APP_CRASHED",
-                "message": "包体闪退，暂不适配",
+                "code": "INJECTION_NETWORK_REVIEW" if evidence.get("injected_network_failure") else "APP_CRASHED",
+                "message": "注入模块网络请求线程崩溃，待复检" if evidence.get("injected_network_failure") else "包体闪退，暂不适配",
                 **evidence,
             }
         if not seen_running:
@@ -2610,6 +2707,10 @@ def run_app_launch_precheck(
                 "message": "发送启动命令后未检测到应用进程",
                 **evidence,
             }
+        if login_review:
+            return {"ok": False, "code": "LOGIN_ENTRY_REVIEW",
+                    "message": "登录入口待复检：" + str(login_review.get("message") or "尚未进入应用"),
+                    "summary": "未确认进入应用，不加黑，不以此判断白包或没有聚合"}
         return {
             "ok": True,
             "code": "LAUNCH_OK",
@@ -2643,9 +2744,9 @@ def collect_device_ocr_text() -> str:
         return ""
     try:
         screenshot = subprocess.run(
-            [adb, "exec-out", "screencap", "-p"],
+            _adb_prefix(adb) + ["exec-out", "screencap", "-p"],
             capture_output=True,
-            timeout=10,
+            timeout=operation_timeout(10),
         )
         if screenshot.returncode != 0 or not screenshot.stdout:
             return ""
@@ -2653,14 +2754,14 @@ def collect_device_ocr_text() -> str:
             [tesseract, "--list-langs"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=operation_timeout(5),
         ).stdout.splitlines()
         language = "eng+chi_sim" if "chi_sim" in languages else "eng"
         result = subprocess.run(
             [tesseract, "stdin", "stdout", "-l", language, "--psm", "6"],
             input=screenshot.stdout,
             capture_output=True,
-            timeout=20,
+            timeout=operation_timeout(20),
         )
         return result.stdout.decode("utf-8", errors="replace").strip()
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
@@ -2668,6 +2769,28 @@ def collect_device_ocr_text() -> str:
 
 
 def run_google_play_precheck(
+    value: str,
+    attempts: int = 5,
+    interval_seconds: float = 2.0,
+    use_ocr: bool = True,
+    verify_apkcombo: bool = False,
+    timeout_seconds: float = 120,
+) -> dict:
+    """Share one total budget across page opening, UI retries, OCR and fallback."""
+    with operation_budget(timeout_seconds) as timer:
+        try:
+            result = _run_google_play_precheck(value, attempts, interval_seconds, use_ocr, verify_apkcombo)
+        except subprocess.TimeoutExpired:
+            if timer.remaining > 0:
+                raise
+            return precheck_timeout_result(resolve_google_play_package(value), timer)
+        if timer.remaining <= 0:
+            return precheck_timeout_result(resolve_google_play_package(value), timer)
+        result['stage_timing'] = timer.snapshot()
+        return result
+
+
+def _run_google_play_precheck(
     value: str,
     attempts: int = 5,
     interval_seconds: float = 2.0,
@@ -2706,8 +2829,9 @@ def run_google_play_precheck(
     stable_skip_code = None
     stable_skip_count = 0
     for _ in range(max(1, attempts)):
+        operation_timeout(1)
         if interval_seconds > 0:
-            time.sleep(interval_seconds)
+            time.sleep(operation_timeout(interval_seconds))
         try:
             texts = collect_device_ui_texts()
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
@@ -3055,7 +3179,7 @@ def prioritized_ad_unit_ids(value, aggregation_verdict: str, field_name: str) ->
     placeholders = {"video", "reward", "rewarded", "rewarded_video", "inter", "interstitial"}
     tokens = []
     for item in re.split(r"[,，\s]+", str(value or "")):
-        item = normalize_optional_parameter(item)
+        item = normalize_ad_unit_id(normalize_optional_parameter(item))
         if item and item not in tokens:
             tokens.append(item)
     concrete = tuple(item for item in tokens if item.casefold() not in placeholders)
@@ -3071,6 +3195,9 @@ def normalize_detected_ad_unit_ids(fields: dict) -> dict:
             raw = re.split(r"[,，\s]+", str(fields[name] or ""))
             if any(item.casefold() in {"video", "inter", "reward", "rewarded", "rewarded_video", "interstitial"} for item in raw):
                 fields["_symbolic_ad_ids_rejected"] = True
+            invalid = [item for item in raw if item and not normalize_ad_unit_id(item)]
+            if invalid:
+                fields.setdefault('_invalid_ad_ids_rejected', {})[name] = list(dict.fromkeys(invalid))[:16]
             fields[name] = ", ".join(prioritized_ad_unit_ids(fields[name], verdict, name))
     return fields
 
@@ -3305,6 +3432,8 @@ def extract_runtime_ad_unit_ids(lines: list[str], target_sdk: str) -> dict:
     IDs lacking that ownership/type evidence remain candidates and are never
     auto-filled.
     """
+    if target_sdk == 'max':
+        return extract_max_runtime_ad_unit_ids(lines)
     if target_sdk == "admob":
         result = extract_admob_runtime_ad_unit_ids(lines)
     else:
@@ -3331,7 +3460,9 @@ def extract_runtime_ad_unit_ids(lines: list[str], target_sdk: str) -> dict:
         for pattern in patterns:
             match = pattern.search(line)
             if match:
-                value = match.group(1).strip()
+                value = normalize_ad_unit_id(match.group(1))
+                if target_sdk == 'admob' and not ADMOB_UNIT.fullmatch(value):
+                    continue
                 if value and value not in ids:
                     ids.append(value)
         if not ids:
@@ -3431,6 +3562,10 @@ def _should_scan_runtime_ad_ids(fields: dict, target_sdk: str) -> bool:
 
 def parse_autodetector_fields(lines: list[str]) -> dict:
     """Parse ZGSDK.AutoDetector log lines into structured fields."""
+    startup_lines = lines
+    round_start = next((i for i in range(len(lines)-1, -1, -1)
+                        if re.search(r'ZGSDK\.AutoDetector:\s*开始聚合平台检测', lines[i])), 0)
+    lines = lines[round_start:]
     tag_lines = [line for line in lines if "ZGSDK.AutoDetector" in line]
     fields = {
         "ok": True,
@@ -3476,10 +3611,18 @@ def parse_autodetector_fields(lines: list[str]) -> dict:
             remember_sdk_display("Appsflyer", af_key)
 
         if content.startswith("最终判断:"):
+            fields["_autodetector_result_seen"] = True
+            fields["_autodetector_report_complete"] = False
+            fields["_autodetector_final_verdict"] = content.replace("最终判断:", "").strip()
             fields["最终判断"] = content.replace("最终判断:", "").strip()
             platform = _target_aggr_from_final(fields["最终判断"])
             if platform and platform not in verdict_history:
                 verdict_history.append(platform)
+
+        elif content.startswith("日志分析:") and fields.get("_autodetector_result_seen"):
+            # This footer follows the detailed SDK/attribution output. A verdict
+            # alone can still be a progressive, truncated result.
+            fields["_autodetector_report_complete"] = True
 
         elif content.startswith("初始页面Activity:"):
             fields["初始Activity"] = content.replace("初始页面Activity:", "").strip()
@@ -3604,7 +3747,15 @@ def parse_autodetector_fields(lines: list[str]) -> dict:
     if _should_scan_runtime_ad_ids(fields, target_sdk):
         fields["_runtime_ad_id_scan_applied"] = True
         fields["_runtime_ad_id_scan_platform"] = target_sdk
-        runtime_ids = extract_runtime_ad_unit_ids(lines, target_sdk)
+        runtime_lines = lines
+        if target_sdk == 'tradplus' and tag_lines:
+            owner = re.search(r"\s(\d+)\s+\d+\s+[VDIWEF]\s", tag_lines[-1])
+            if owner:
+                runtime_lines = [line for line in lines if (pid := re.search(
+                    r"\s(\d+)\s+\d+\s+[VDIWEF]\s", line)) and pid[1] == owner[1]]
+        runtime_ids = extract_runtime_ad_unit_ids(runtime_lines, target_sdk)
+        if runtime_ids.get('conflicting_ids'):
+            fields['_aggregation_evidence_conflict'] = '同一 MAX 广告位出现类型冲突，已拒绝自动补充'
         if not fields["激励视频聚合id"] and runtime_ids["rewarded_ids"]:
             fields["激励视频聚合id"] = ", ".join(runtime_ids["rewarded_ids"])
         if not fields["插屏聚合id"] and runtime_ids["interstitial_ids"]:
@@ -3630,7 +3781,85 @@ def parse_autodetector_fields(lines: list[str]) -> dict:
     retained_logs = list(
         dict.fromkeys(tag_lines[-50:] + runtime_ids["evidence"][-20:] + level_runtime[-4:])
     )
+    # A detector-confirmed config hint may start a scoped read even when its
+    # platform score is zero. SDK names alone never establish this hint.
+    start = next((index for index in range(len(lines) - 1, -1, -1)
+                  if re.search(r"ZGSDK\.AutoDetector:\s*开始聚合平台检测", lines[index])), 0)
+    config_hints = [line for line in lines[start:] if re.search(
+        r"ZGSDK\.mDetector:\s*TopOn:\s*\d+\s*[（(]有TopOn配置:\s*(?:true|false)", line, re.I)]
+    if config_hints:
+        fields["_topon_config_candidate"] = bool(re.search(
+            r"有TopOn配置:\s*true\b", config_hints[-1], re.I))
+        retained_logs.append(config_hints[-1])
+    for line in lines[start:]:
+        if "ZGSDK.AutoDetector:" not in line and "ZGSDK.AutoMediaDetect:" not in line:
+            continue
+        app_match = re.search(r"AdMob应用ID=(ca-app-pub-\d{16}~\d{10})", line)
+        if app_match:
+            fields["_admob_config_app_id"] = app_match[1]
+        if re.search(r"AppLovin聚合平台=admob(?:[,}\s]|$)", line, re.I):
+            fields["_admob_provider_hint"] = True
+    target_pid_match = re.search(r"\s(\d+)\s+\d+\s+[VDIWEF]\s", tag_lines[-1]) if tag_lines else None
+    def same_detector_process(line):
+        match = re.search(r"\s(\d+)\s+\d+\s+[VDIWEF]\s", line)
+        return not target_pid_match or (match and match[1] == target_pid_match[1])
+    init_calls = [line for line in lines[start:] if same_detector_process(line) and re.search(
+        r"\bTUFlutterBridge:\s*initThinkUpSDK:\s*[A-Za-z0-9_-]{6,128}\s*,\s*[A-Za-z0-9_-]{16,128}(?:\s|$)",
+        line)]
+    if init_calls:
+        fields["_topon_init_call_detected"] = True
+        # Retain the invocation identity, never copy its SDK key to reports.
+        fields["_topon_init_evidence"] = "TUFlutterBridge: initThinkUpSDK（初始化调用，App ID/Key已省略；成功状态未确认）"
+        retained_logs.append(fields["_topon_init_evidence"])
     fields["完整日志"] = "\n".join(retained_logs)
+    if (target_pid_match and not fields.get('_autodetector_result_seen')
+            and any(same_detector_process(s) and 'LicenseClient:' in s and 'Local install check failed due to wrong installer' in s for s in startup_lines)
+            and any(same_detector_process(s) and 'LicenseClient:' in s and 'Error while checking license:' in s and 'Could not bind with the licensing service' in s for s in lines)):
+        fields.update(ok=False, _runtime_code='APP_LICENSE_CHECK_FAILED',
+                      error='安装来源或 Play 授权服务检查失败，检测未完成，需复检启动环境',
+                      _detection_environment_review=True)
+    # Only scope lines that can contain these new features; avoid an extra PID
+    # regex and TradPlus regex pass across all SDK traffic on ordinary packages.
+    scoped_lines = [line for line in lines[start:]
+                    if ('tpBountySlotId' in line or 'tpInterludeSlotId' in line
+                        or 'TradPlusLog:' in line
+                        or 'ZGSDK.mediationEvent:' in line
+                        or 'AdmobInterstitial:' in line or 'AdmobRewarded:' in line
+                        or 'AdmobRewardVideo:' in line or 'AdmobSplash:' in line
+                        or 'AdmobAppOpen:' in line
+                        or ('BaseAd' in line and 'OpenAd_onAdDisplayed' in line)
+                        or ('AppLovinSdk:' in line and any(token in line.casefold() for token in (
+                            'mediation provider', 'mediationprovider', 'non-max', 'non max'))))
+                    and target_pid_match and same_detector_process(line)]
+    fields['_max_non_max_evidence'] = any(
+        'AppLovinSdk:' in line and not any(tag in line for tag in ('ZGSDK.AutoMediaDetect', 'ZGSDK.mDetector'))
+        and (re.search(r'non.max mediation detected|initializing sdk in non.max environment', line, re.I)
+             or (provider := re.search(r'(?:Mediation Provider:\s*|mediationProvider\s*=\s*)([A-Za-z0-9_-]+)', line, re.I))
+             and provider[1].casefold() not in {'max', 'null', 'unknown', 'none'})
+        for line in scoped_lines)
+    if (target_sdk in {'ironsource', 'levelplay'}
+            and not fields.get('_aggregation_evidence_conflict')
+            and not fields['_max_non_max_evidence']):
+        replacement = unity_max_replaces_failed_levelplay(
+            startup_lines, target_pid_match[1] if target_pid_match else None,
+            {'interstitial': re.split(r'[,，\s]+', fields['插屏聚合id']),
+             'reward': re.split(r'[,，\s]+', fields['激励视频聚合id'])},
+            tag_lines[-1] if tag_lines else '')
+        if replacement:
+            fields.update(
+                _raw_aggregation_verdict=fields['最终判断'],
+                最终判断='MAX聚合（Unity原生初始化及两类加载确认）',
+                插屏聚合id=', '.join(replacement['interstitial_ids']),
+                激励视频聚合id=', '.join(replacement['rewarded_ids']),
+                _aggregation_platform_corrected='levelplay_to_max_unity_runtime',
+                广告ID识别来源='max_runtime_log_explicit', 广告ID识别置信度='高',
+                运行时候选广告ID=replacement['candidate_ids'],
+                运行时候选广告ID详情=replacement['matches'],
+                _runtime_ad_id_scan_platform='max',
+            )
+            fields['完整日志'] += '\n' + '\n'.join(replacement['evidence'][-4:])
+    fields = supplement_tradplus_fields(fields, scoped_lines)
+    fields['_recognition_rules'] = dict(rule_identity())
     return normalize_detected_ad_unit_ids(fields)
 
 
@@ -3658,12 +3887,12 @@ def _run_adb(args: list[str], timeout: float = 8) -> subprocess.CompletedProcess
     if not adb:
         raise FileNotFoundError("adb")
     return subprocess.run(
-        [adb] + args,
+        _adb_prefix(adb) + args,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        timeout=operation_timeout(timeout),
     )
 
 
@@ -4760,9 +4989,9 @@ def start_logcat_stream(pattern: str, uid: str | None = None):
         raise FileNotFoundError("adb")
 
     # 先清除旧日志缓冲，只获取启动后的新日志
-    subprocess.run([adb, "logcat", "-c"], capture_output=True, timeout=5)
+    subprocess.run(_adb_prefix(adb) + ["logcat", "-c"], capture_output=True, timeout=5)
 
-    cmd = [adb, "logcat"]
+    cmd = _adb_prefix(adb) + ["logcat"]
     if uid:
         cmd.extend(["--uid", uid])
 
@@ -4924,7 +5153,7 @@ def build_force_stop_cmd(package_name: str) -> list[str]:
 
 def build_open_app_cmd(package_name: str) -> list[str]:
     adb = get_adb_path()
-    return [adb, "shell", "monkey", "-p", package_name,
+    return _adb_prefix(adb) + ["shell", "monkey", "-p", package_name,
             "-c", "android.intent.category.LAUNCHER", "1"]
 
 
@@ -5030,6 +5259,26 @@ def clear_logcat_buffer() -> None:
         )
 
 
+def _complete_runtime_mediation(fields: dict) -> bool:
+    """Complete original runtime fields do not need slow device supplements."""
+    verdict = str(fields.get('最终判断') or '').strip()
+    if (not re.match(r'^(?:admob|max|applovin|ironsource|levelplay|topon|anythink|tradplus)\s*聚合', verdict, re.I)
+            or any(word in verdict for word in ('推断', '候选', '待验证', '待确认'))
+            or fields.get('_runtime_code') or fields.get('_aggregation_evidence_conflict')
+            or fields.get('_invalid_ad_ids_rejected')):
+        return False
+    for key in ('插屏聚合id', '激励视频聚合id'):
+        values = re.split(r'[,，\s]+', normalize_optional_parameter(fields.get(key)))
+        if 'admob' in verdict.casefold() and not any(ADMOB_UNIT.fullmatch(value) for value in values):
+            return False
+        if re.match(r'^(?:max|applovin)', verdict, re.I) and not any(re.fullmatch(r'[a-fA-F0-9]{16}', value) for value in values):
+            return False
+        if not any(value and value.casefold() not in {'video', 'inter', 'reward', 'rewarded', 'interstitial', 'external'}
+                   for value in values):
+            return False
+    return True
+
+
 def extract_logcat_fields(
     uid: str | None = None,
     on_line=None,
@@ -5037,6 +5286,10 @@ def extract_logcat_fields(
     attempts: int = LOGCAT_READ_ATTEMPTS,
     timeout_seconds: float = LOGCAT_READ_TIMEOUT_SECONDS,
     retry_delay_seconds: float = 0.5,
+    captured_lines=None,
+    include_device_supplements: bool = True,
+    on_progress=None,
+    supplement_session=None,
 ) -> dict:
     """Read AutoDetector fields with bounded output and ADB-aware retries."""
     adb = get_adb_path()
@@ -5053,6 +5306,17 @@ def extract_logcat_fields(
     timeout_seconds = max(1.0, float(timeout_seconds))
     last_error = ""
     last_state = "device"
+    def progress(message):
+        if on_progress:
+            on_progress(message)
+    command_count = 0
+    def bounded_run(*args, **kwargs):
+        nonlocal command_count
+        command_count += 1
+        kwargs['timeout'] = operation_timeout(kwargs.get('timeout', 30))
+        return subprocess.run(*args, **kwargs)
+    def bounded_manifest(path, *, timeout_seconds=30):
+        return dump_apk_android_manifest(path, timeout_seconds=operation_timeout(timeout_seconds))
     for attempt in range(1, attempts + 1):
         logcat_cmd = [adb, "logcat"]
         if uid:
@@ -5062,13 +5326,14 @@ def extract_logcat_fields(
         # each automation run, so 20k recent lines comfortably cover detection.
         logcat_cmd.extend(["-d", "-t", str(LOGCAT_READ_MAX_LINES)])
         try:
+            progress("正在读取设备日志...")
             result = subprocess.run(
                 logcat_cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout_seconds,
+                timeout=operation_timeout(timeout_seconds),
             )
             if result.returncode != 0:
                 last_error = (result.stderr or result.stdout or "").strip()
@@ -5089,9 +5354,39 @@ def extract_logcat_fields(
                     "_logcat_attempts": attempt,
                 }
             lines = result.stdout.split("\n")
+            if captured_lines:
+                # Both inputs are already scoped to the same UID. Preserve
+                # chronological ordering so a new round never inherits old IDs.
+                lines = sorted(dict.fromkeys([*captured_lines, *lines]), key=lambda line: line[:18])
+            progress("正在解析聚合参数...")
             fields = parse_autodetector_fields(lines)
-            if uid:
-                fields = supplement_family_config(fields, adb, uid)
+            needs_supplements = bool(uid and not _complete_runtime_mediation(fields))
+            fields['_device_supplements_deferred'] = bool(needs_supplements and not include_device_supplements)
+            if needs_supplements and include_device_supplements:
+                timings = []
+                def measured(stage, fn):
+                    started = time.monotonic()
+                    before = command_count
+                    hits = supplement_session.hits if supplement_session is not None else 0
+                    try:
+                        return fn()
+                    finally:
+                        timings.append({'stage': stage,
+                            'elapsed_seconds': round(time.monotonic() - started, 4),
+                            'device_commands': command_count - before,
+                            'apk_cache_hits': (supplement_session.hits - hits) if supplement_session is not None else 0})
+                static_options = {'session': supplement_session} if supplement_session is not None else {}
+                progress("正在核对 APK 聚合特征...")
+                fields = measured('apk_features', lambda: probe_installed_apk(fields, adb, uid, manifest_reader=bounded_manifest, runner=bounded_run, **static_options))
+                progress("正在补查 AdMob 配置...")
+                fields = measured('admob_preferences', lambda: supplement_admob_preferences(fields, adb, uid, runner=bounded_run))
+                progress("正在补查聚合配置...")
+                fields = measured('family_config', lambda: supplement_family_config(fields, adb, uid, runner=bounded_run))
+                fields = measured('max_preferences', lambda: supplement_max_preferences(fields, adb, uid, runner=bounded_run))
+                fields = measured('topon_candidates', lambda: apply_topon_preset_candidates(fields))
+                progress("正在核对 APK 广告配置...")
+                fields = measured('admob_assets', lambda: supplement_admob_assets(fields, adb, uid, manifest_reader=bounded_manifest, runner=bounded_run, **static_options))
+                fields['_device_supplement_timings'] = timings
             if on_line:
                 for line in lines:
                     if (

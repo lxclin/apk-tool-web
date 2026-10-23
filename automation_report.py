@@ -11,6 +11,7 @@ import tempfile
 import threading
 import uuid
 from app_version import REPORT_SCHEMA_VERSION
+from recognition_rules import RULESET_VERSION
 
 
 SCHEMA_VERSION = REPORT_SCHEMA_VERSION
@@ -72,6 +73,7 @@ class AutomationReportStore:
             )
             report = {
                 "schema_version": SCHEMA_VERSION,
+                "loaded_rules_version": RULESET_VERSION,
                 "report_id": report_id,
                 "package_name": package_name,
                 "task_gid": task_gid,
@@ -147,7 +149,11 @@ class AutomationReportStore:
             report = self.load(path)
             if not report:
                 return {}
-            report["updated_at"] = _now_iso()
+            if report.get('status') != 'running' and stage not in {'process_cleanup', 'retry_queued'}:
+                return deepcopy(report)
+            event_at = _now_iso()
+            if report.get('status') == 'running':
+                report["updated_at"] = event_at
             event_data = dict(data or {}) if isinstance(data, dict) else {}
             # Keep the latest full extraction once at report level. Repeating
             # it in every replay heartbeat makes reports huge and obscures the
@@ -157,7 +163,7 @@ class AutomationReportStore:
                 report["fields"] = _safe(fields)
             report["events"].append(
                 {
-                    "at": report["updated_at"],
+                    "at": event_at,
                     "stage": str(stage or ""),
                     "message": str(message or ""),
                     "data": _safe(event_data),
@@ -177,6 +183,9 @@ class AutomationReportStore:
         data=None,
     ) -> dict:
         with self._lock:
+            existing = self.load(path)
+            if existing and existing.get('status') != 'running':
+                return deepcopy(existing)
             report = self.add_event(
                 path,
                 "finished",

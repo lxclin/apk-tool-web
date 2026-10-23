@@ -18,6 +18,28 @@ FIELDS = {"1": "激励视频聚合id", "3": "插屏聚合id"}
 MAX_BYTES = 4 * 1024 * 1024
 
 
+def should_probe_topon_config(fields):
+    """Only an explicit platform or a current detector config hint may probe."""
+    if fields.get("_aggregation_evidence_conflict") or fields.get("_runtime_code"):
+        return False
+    if fields.get("_apk_probe_without_detection") and fields.get("_topon_sdk_candidate"):
+        # An empty Logcat snapshot must not manufacture a completed detection
+        # and send unknown attribution down the terminal backend-clear path.
+        return False
+    verdict = str(fields.get("最终判断") or "").strip().casefold()
+    if any(name in verdict for name in ("topon", "anythink")):
+        return True
+    unknown = not verdict or verdict in {
+        "未检测到主要聚合平台", "未检测到聚合平台", "未发现主要聚合平台",
+        "未发现聚合平台", "未识别出聚合类型", "未识别聚合类型", "无聚合平台",
+    }
+    return unknown and (
+        fields.get("_topon_config_candidate") is True
+        or fields.get("_topon_init_call_detected") is True
+        or fields.get("_topon_sdk_candidate") is True
+    )
+
+
 class TopOnConflictError(ValueError):
     """Conflicting live strategies must not be bypassed using an older backup."""
 
@@ -123,9 +145,21 @@ def extract_topon_strategies(database, index, read_external):
 
 def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
     """Bound all device reads to eight seconds and a uniquely matched UID."""
-    verdict = str(fields.get("最终判断") or "").casefold()
-    if not any(name in verdict for name in ("topon", "anythink")):
+    if not should_probe_topon_config(fields):
         return fields
+    verdict = str(fields.get("最终判断") or "")
+    recovering = not any(name in verdict.casefold() for name in ("topon", "anythink"))
+    if recovering:
+        # Unowned IDs/keys can belong to another platform; never relabel them.
+        absent = {"", "未找到", "暂未找到", "暂未找到key", "-", "none", "null"}
+        if any(str(fields.get(name) or "").strip().casefold() not in absent
+               for name in (*FIELDS.values(), "AppLovin SDK Key", "IronSource SDK Key",
+                            "LevelPlay SDK Key", "TradPlus APP ID")):
+            return fields
+        if any(str(sdk.get("key") or "").strip().casefold() not in absent
+               for sdk in fields.get("SDK列表", []) if isinstance(sdk, dict)
+               and str(sdk.get("名称") or "").casefold() not in {"appsflyer", "adjust"}):
+            return fields
     if all(fields.get(name) for name in FIELDS.values()) or not str(uid or "").isdigit():
         return fields
     started = time.monotonic()
@@ -168,10 +202,25 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
                     mode = candidate
                     return response.stdout
             return b""
-        database = read("databases/thinkup.db")
+        # Prefer the layout identified in the current target APK/logs. Never
+        # combine a database from one SDK family with another family's index.
+        families = ("secmtp", "thinkup") if fields.get("_topon_sdk_candidate") else ("thinkup", "secmtp")
+        database = b""
+        family = ""
+        for candidate in families:
+            database = read(f"databases/{candidate}.db")
+            if database:
+                family = candidate
+                break
         if not database:
             raise ValueError("TopOn 数据库不可读或不存在")
-        index_path = "files/tktp/thinkup_place_data_tkv"
+        if recovering:
+            apps = topon_database_scope(database)
+            if not apps:
+                raise ValueError("TopOn AP_SY App ID 缺失，不能恢复聚合类型")
+            if len(apps) != 1:
+                raise ValueError("TopOn App ID 未唯一确定，不能恢复聚合类型")
+        index_path = f"files/tktp/{family}_place_data_tkv"
         external_cache = {}
         def external(filename):
             if filename not in external_cache:
@@ -190,6 +239,10 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
             break
         if ids is None:
             raise ValueError("TopOn 策略索引损坏、加密或格式不支持")
+        if recovering and any(ids.values()):
+            fields.setdefault("_raw_aggregation_verdict", verdict)
+            fields["最终判断"] = "TopOn聚合（目标包有效策略配置确认，待回放验证）"
+            fields["_aggregation_platform_corrected"] = "unknown_to_topon_config"
         applied = False
         for name, values in ids.items():
             if values and not fields.get(name):
@@ -201,6 +254,7 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
                 }
                 applied = True
         if applied:
+            fields.pop("_topon_presets_pending_validation", None)
             fields["广告ID识别来源"] = "topon_config_strategy"
             fields["广告ID识别置信度"] = "高"
         fields["_topon_config_read"] = "已读取有效策略" if applied else "有效策略中未取得缺失广告类型"

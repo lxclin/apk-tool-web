@@ -681,7 +681,7 @@ select.form-input {
         <h2>Google Play 页面预检</h2>
       </div>
       <div class="precheck-help">
-        只读取今日 Asana 区段并跳过已完成任务。仅内购无广告时加黑；包名含独立 jp 段且页面存在明显日文内容时按日本包体加黑。加黑结论会使用“自动化适配”页的后台接口凭证自动提交并刷新缓存；提交失败会保留明确状态和 Asana 失败评论。未发现广告和内购标识时继续下载并人工确认。正常识别优先读取手机 UI 控件，信息不足时才使用内存截图 OCR，不保留截图文件。
+        只读取今日 Asana 区段并跳过已完成任务。仅内购无广告时加黑；包名含独立 jp 段且页面存在明显日文内容时按日本包体加黑。加黑结论会使用“自动化适配”页的后台接口凭证自动提交，同时关闭 A2 并刷新缓存及回读确认；提交失败会保留明确状态和 Asana 失败评论。未发现广告和内购标识时继续下载并人工确认。正常识别优先读取手机 UI 控件，信息不足时才使用内存截图 OCR，不保留截图文件。
       </div>
     </div>
 
@@ -759,7 +759,7 @@ select.form-input {
     </div>
 
     <div class="card" id="privateCpCandidateCard" style="display:none">
-      <div class="card-header"><div class="dot" style="background:var(--brand)"></div><h2>高概率 CP 分配</h2></div>
+      <div class="card-header"><div class="dot" style="background:var(--brand)"></div><h2>候选筛选</h2></div>
       <div class="precheck-help">
         使用下方“当前 Asana 任务”区域的后台接口凭证，读取尚未分配的待适配 CP，按照历史包名成功率预估并默认勾选推荐项。评分只用于队列排序，提交前可以手动增删；确认后才会分配给 rain。
       </div>

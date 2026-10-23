@@ -558,6 +558,10 @@ def _classify_crash_scope(scope: str, package_name: str, *, rules=None) -> dict:
             "summary": _extract_summary(scope, package_name),
         }
     )
+    if (java_authoritative and re.search(r'java\.lang\.SecurityException:\s*Permission denied', scope)
+            and 'missing INTERNET permission?' in scope
+            and re.search(r'\bat com\.zygote\.ads\.utils\.HttpClientUtils(?:\$\d+)?\.', scope)):
+        result['injected_network_failure'] = True
     if kind == "lifecycle":
         result["exit_reason"] = result["reason_code"]
 

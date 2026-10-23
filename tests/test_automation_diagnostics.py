@@ -47,6 +47,26 @@ def test_field_and_replay_snapshots_omit_keys_ids_and_logs():
     assert "secret" not in str(state) + str(replay)
 
 
+def test_capture_gap_and_stage_overrun_are_visible_without_raw_logs():
+    events = [
+        {'stage': 'raw_log_archive_finished', 'data': {'details': {'status': 'stopped', 'had_interruptions': True}}},
+        {'stage': 'operation_timing', 'data': {'details': {'elapsed_seconds': 540, 'budget_seconds': 120},
+                                             'timing': {'wall_monotonic_gap_seconds': 60}}},
+    ]
+    result = analyze_reports([_report('com.demo', 'needs_review', 'DETECTION_LOG_INCOMPLETE', 0, events=events)])
+    assert {f['code'] for f in result['findings']} == {
+        'RAW_LOG_INTERRUPTED', 'STAGE_TIME_BUDGET_EXCEEDED', 'WALL_CLOCK_GAP'}
+
+
+def test_old_launch_failure_without_diagnostic_is_flagged_and_new_one_is_not():
+    reports = [_report('com.old', 'failed', 'APP_LAUNCH_NOT_CONFIRMED', 0),
+               _report('com.new', 'failed', 'APP_LAUNCH_NOT_CONFIRMED', 1,
+                       fields={'_launch_diagnostics': {'reason_code': 'NO_LAUNCHER', 'status': 'collected'}})]
+    result = analyze_reports(reports)
+    assert [(f['package_name'], f['code']) for f in result['findings']] == [
+        ('com.old', 'LAUNCH_FAILURE_WITHOUT_SYSTEM_EVIDENCE')]
+
+
 def test_diagnostics_find_unchanged_af_retry_and_reversed_provisional_result():
     af_fields = {
         "最终判断": "MAX聚合", "归因平台": "AppsFlyer, Adjust",

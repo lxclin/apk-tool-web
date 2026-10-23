@@ -1,4 +1,5 @@
 import io
+import json
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,188 @@ from ad_replay import (
     REPLAY_LOG_DRAIN_BATCH_SIZE,
     _drain_logcat_queue,
 )
+
+
+def invocation_event(ad_id='inter-1', platform='ADMOB', error=None, ad_type='interstitial'):
+    return 'ZGSDK.mediationEvent: mediation_call_status extra = ' + json.dumps({
+        'status': 'mediation_call_failed', 'platform': platform, 'adUnitId': ad_id,
+        'adType': ad_type, 'session_id': 'invocation-session',
+        'errorMessage': error or 'VerifyError - Verifier rejected class com.zygote.ads.mediation.admob.AdMobInterstitialAd$1',
+    })
+
+
+def gma_missing_load_error(kind='interstitial'):
+    name = 'InterstitialAd' if kind == 'interstitial' else 'RewardedAd'
+    return (
+        f'AdMob {kind} load invocation failed: NoSuchMethodError - No static method '
+        'load(Landroid/content/Context;Ljava/lang/String;Lcom/google/android/gms/ads/AdRequest;'
+        f'Lcom/google/android/gms/ads/{kind}/{name}LoadCallback;)V in class '
+        f'Lcom/google/android/gms/ads/{kind}/{name}; or its super classes'
+    )
+
+
+def levelplay_init_event(**overrides):
+    event = {'status': 'load_failed', 'platform': 'LEVEL_PLAY',
+             'adUnitId': 'inter-1', 'adType': 'interstitial', 'errorCode': 625,
+             'errorMessage': 'Load must be called after init success callback'}
+    event.update(overrides)
+    return 'ZGSDK.mediationEvent: mediation_call_status extra = ' + json.dumps(event)
+
+
+@pytest.mark.parametrize('token,field', [('interstitial', 'interstitial'), ('reward', 'rewarded')])
+@pytest.mark.parametrize('verdict', ['LevelPlay聚合', 'IronSource聚合'])
+def test_levelplay_explicit_init_failure_is_review(token, field, verdict):
+    ev = AdReplayEvaluator(ReplayExpectation.from_values(
+        'inter-1' if field == 'interstitial' else '',
+        'inter-1' if field == 'rewarded' else '', verdict))
+    ev.feed(levelplay_init_event(adType=token))
+    result = ev.result(timed_out=False)
+    assert result['code'] == 'SDK_INITIALIZATION_NOT_READY'
+    assert result[field]['request_observed']
+    assert not result[field]['displayed']
+    assert result['runtime']['crashed'] is False
+    assert accept_single_format_replay(result) is result
+    comment = build_replay_failure_comment('com.demo', result)
+    assert 'REPLAY_ENVIRONMENT_REVIEW' in comment
+    assert '初始化尚未成功' in comment
+    assert 'Load must be called after init success callback' in comment
+
+
+@pytest.mark.parametrize('line', [
+    levelplay_init_event(adUnitId='other'),
+    levelplay_init_event(adType='reward'),
+    levelplay_init_event(platform='MAX'),
+    levelplay_init_event(platform='ADMOB'),
+    levelplay_init_event(errorCode=509, errorMessage='No Fill'),
+    levelplay_init_event(errorCode=625, errorMessage='Network error'),
+    levelplay_init_event(errorCode=508),
+    levelplay_init_event(status='load_success'),
+    levelplay_init_event(status='display_success'),
+    'ZGSDK.mDetector: ' + levelplay_init_event(),
+    'ZGSDK.AutoMediaDetect: ' + levelplay_init_event(),
+    'LevelPlay error 625: Load must be called after init success callback',
+])
+def test_levelplay_init_failure_requires_target_authoritative_evidence(line):
+    ev = AdReplayEvaluator(ReplayExpectation.from_values('inter-1', '', 'LevelPlay聚合'))
+    ev.feed(line)
+    assert ev.invocation_failure is None
+    assert ev.result(timed_out=True)['code'] != 'SDK_INITIALIZATION_NOT_READY'
+
+
+@patch('ad_replay.stop_logcat_stream')
+@patch('ad_replay.subprocess.run')
+@patch('ad_replay.force_stop_app', return_value=(True, 'ok'))
+@patch('ad_replay.PackageRuntimeMonitor')
+@patch('ad_replay.start_logcat_stream')
+def test_levelplay_init_error_stops_listener_promptly(start_stream, monitor, _force_stop, launch, stop_stream):
+    proc = MagicMock()
+    proc.stdout = io.StringIO(levelplay_init_event() + '\n')
+    proc.poll.return_value = None
+    start_stream.return_value = proc
+    monitor.return_value.poll.return_value = {'ok': True}
+    monitor.return_value.observe_log_line.return_value = None
+    launch.return_value = MagicMock(returncode=0)
+    result = run_ad_replay_check('com.demo', '10250',
+        ReplayExpectation.from_values('inter-1', '', 'LevelPlay聚合'), timeout_seconds=10)
+    assert result['code'] == 'SDK_INITIALIZATION_NOT_READY'
+    assert result['elapsed_seconds'] < 10
+    stop_stream.assert_called_once()
+
+
+@pytest.mark.parametrize('kind,token,field', [
+    ('interstitial', 'interstitial', 'interstitial'), ('rewarded', 'reward', 'rewarded'),
+])
+def test_host_gma_missing_load_is_environment_failure(kind, token, field):
+    ev = AdReplayEvaluator(ReplayExpectation.from_values(
+        'inter-1' if field == 'interstitial' else '',
+        'inter-1' if field == 'rewarded' else '', 'AdMob聚合'))
+    ev.feed(invocation_event(error=gma_missing_load_error(kind), ad_type=token))
+    result = ev.result(timed_out=False)
+    assert result['code'] == 'APP_RUNTIME_INJECTION_FAILED'
+    assert 'load()' in result['message']
+    assert result[field]['displayed'] is False
+    assert accept_single_format_replay(result) is result
+    comment = build_replay_failure_comment('com.demo', result)
+    assert 'REPLAY_ENVIRONMENT_REVIEW' in comment
+    assert 'No static method load(' in comment
+
+
+@pytest.mark.parametrize('line', [
+    invocation_event(ad_id='other', error=gma_missing_load_error()),
+    invocation_event(platform='MAX', error=gma_missing_load_error()),
+    invocation_event(ad_type='reward', error=gma_missing_load_error()),
+    invocation_event(error=gma_missing_load_error().replace('load(', 'other(')),
+    invocation_event(error=gma_missing_load_error().replace('InterstitialAd;', 'OtherAd;')),
+    invocation_event(error=gma_missing_load_error().replace('AdMob interstitial load invocation failed:', 'adapter failed:')),
+    invocation_event(error='AdMob interstitial load invocation failed: No Fill'),
+    invocation_event(error='AdMob interstitial load invocation failed: Network timeout'),
+    'ZGSDK.AdMob.Inter: ' + gma_missing_load_error(),
+    'ZGSDK.mDetector: ' + invocation_event(error=gma_missing_load_error()),
+])
+def test_host_gma_linkage_guard_rejects_unrelated_or_ordinary_failures(line):
+    ev = AdReplayEvaluator(ReplayExpectation.from_values('inter-1', '', 'AdMob聚合'))
+    ev.feed(line)
+    assert ev.invocation_failure is None
+
+
+@pytest.mark.parametrize('ad_type,field', [('interstitial','interstitial'), ('reward','rewarded')])
+def test_target_injection_linkage_failure_is_environment_issue(ad_type, field):
+    ev = AdReplayEvaluator(ReplayExpectation.from_values('inter-1' if field == 'interstitial' else '', 'inter-1' if field == 'rewarded' else '', 'AdMob聚合'))
+    ev.feed(invocation_event(ad_type=ad_type))
+    result = ev.result(timed_out=True)
+    assert result['code'] == 'APP_RUNTIME_INJECTION_FAILED'
+    assert result['ok'] is False
+    assert result[field]['request_observed'] is True
+    assert result[field]['displayed'] is False
+    assert ev.terminal_failure_settled
+    assert not ev.has_in_flight_attempt
+    assert accept_single_format_replay(result) is result
+    assert 'REPLAY_ENVIRONMENT_REVIEW' in build_replay_failure_comment('com.demo', result)
+
+
+@pytest.mark.parametrize('line', [
+    invocation_event(ad_id='other'),
+    invocation_event(platform='MAX'),
+    invocation_event(error='VerifyError in com.example.adapter.AdClass'),
+    'ZGSDK.AdMob.Inter: VerifyError com.zygote.ads.mediation.admob.AdMobInterstitialAd',
+    'ZGSDK.mDetector: ' + invocation_event(),
+])
+def test_unrelated_or_weak_linkage_evidence_does_not_stop_replay(line):
+    ev = AdReplayEvaluator(ReplayExpectation.from_values('inter-1', '', 'AdMob聚合'))
+    ev.feed(line)
+    assert ev.invocation_failure is None
+    assert ev.result(timed_out=True)['code'] != 'APP_RUNTIME_INJECTION_FAILED'
+
+
+def test_call_failure_closes_request_without_reading_success_names_in_error():
+    ev = AdReplayEvaluator(ReplayExpectation.from_values('inter-1', '', 'AdMob聚合'))
+    ev.feed('ZGSDK.mediationEvent: extra = ' + json.dumps({'status':'load_start','adType':'interstitial','adUnitId':'inter-1','session_id':'invocation-session'}))
+    assert ev.has_in_flight_attempt
+    ev.feed(invocation_event(error='onAdDisplayed could not be invoked'))
+    assert ev.terminal_failure_settled
+    assert not ev.has_in_flight_attempt
+    assert not ev.states['interstitial'].displayed
+    assert ev.invocation_failure is None
+
+
+@patch('ad_replay.stop_logcat_stream')
+@patch('ad_replay.subprocess.run')
+@patch('ad_replay.force_stop_app', return_value=(True, 'ok'))
+@patch('ad_replay.PackageRuntimeMonitor')
+@patch('ad_replay.start_logcat_stream')
+@pytest.mark.parametrize('error', [None, gma_missing_load_error()])
+def test_replay_returns_immediately_on_target_injection_linkage_error(start_stream, monitor, _force_stop, launch, stop_stream, error):
+    proc = MagicMock()
+    proc.stdout = io.StringIO(invocation_event(error=error) + '\n')
+    proc.poll.return_value = None
+    start_stream.return_value = proc
+    monitor.return_value.poll.return_value = {'ok':True}
+    monitor.return_value.observe_log_line.return_value = None
+    launch.return_value = MagicMock(returncode=0)
+    result = run_ad_replay_check('com.demo', '10250', ReplayExpectation.from_values('inter-1', '', 'AdMob聚合'), timeout_seconds=10)
+    assert result['code'] == 'APP_RUNTIME_INJECTION_FAILED'
+    assert result['elapsed_seconds'] < 10
+    stop_stream.assert_called_once()
 
 
 def test_one_verified_format_accepts_aggregation_without_falsifying_other_type():

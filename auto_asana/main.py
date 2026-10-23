@@ -155,6 +155,8 @@ _PRECHECK_CODE_STATUSES = {
     "IAP_ONLY": "已加黑",
     "JAPANESE_PACKAGE": "已加黑",
     "GOOGLE_LOGIN_REQUIRED": "已加黑",
+    "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
+    "LOGIN_ENTRY_REVIEW": "登录入口待复检",
     "NO_ADS_OR_IAP": "待处理",
     "DEVICE_UNSUPPORTED": "设备不支持",
     "COUNTRY_UNSUPPORTED": "地区不支持",
@@ -169,14 +171,19 @@ _PRECHECK_CODE_STATUSES = {
 }
 
 _AUTOMATION_CODE_STATUSES = {
+    "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
+    "ASANA_BLACKLIST_CHECK_FAILED": "加黑状态待核验",
     "THIRD_PARTY_CHECK_FAILED": "第三方下载待确认",
     "APKPURE_CHECK_FAILED": "APKPure待确认",
     "RECHECK_REQUESTED": "待处理",
+    "MANUAL_CHECK_REQUIRED": "参数待确认",
     "AGGREGATION_REPLAY_SUCCESS": "聚合适配成功",
     "AGGREGATION_REPLAY_PARTIAL_SUCCESS": "聚合适配成功",
     "NON_GAME_AGGREGATION_EMPTY": "非游戏参数为空",
+    "AGGREGATION_TYPE_EMPTY_NOT_ADAPTED": "聚合类型识别为空，暂不适配",
     "UNSUPPORTED_ATTRIBUTION": "其他归因",
     "UNSUPPORTED_AGGREGATION": "TradPlus暂不适配",
+    "TRADPLUS_AD_IDS_EMPTY_NOT_ADAPTED": "TradPlus聚合未识别出聚合广告id，暂不适配",
     "SUSPECTED_WHITE_PACKAGE": "疑似白包，暂不适配",
     "SUSPECTED_WHITE_PACKAGE_REVIEW": "疑似白包，暂不适配",
     "INFERRED_REPLAY_UNVERIFIED": "聚合推断待复检",
@@ -184,6 +191,12 @@ _AUTOMATION_CODE_STATUSES = {
     "REPLAY_ENVIRONMENT_REVIEW": "回放环境待复检",
     "LOGCAT_ENDED": "回放环境待复检",
     "APP_RUNTIME_INJECTION_FAILED": "回放环境待复检",
+    "SDK_INITIALIZATION_NOT_READY": "初始化待复检",
+    "ADMOB_MODULE_ISOLATION": "回放环境待复检",
+    "ADMOB_MODULE_LOAD_FAILED": "回放环境待复检",
+    "ADMOB_COMPAT_RESTORE_FAILED": "回放环境待复检",
+    "ADMOB_COMPAT_VERIFIED_REVIEW": "回放环境待复检",
+    "ADMOB_COMPAT_UNVERIFIED_REVIEW": "回放环境待复检",
     "REPLAY_EXCEPTION": "回放环境待复检",
     "AGGREGATION_TYPE_EMPTY": "参数待确认",
     "AGGREGATION_RESULT_INCOMPLETE": "参数待确认",
@@ -213,6 +226,7 @@ _AUTOMATION_CODE_STATUSES = {
     "PRECHECK_BLACKLIST_CACHE_FAILED": "加黑缓存刷新失败",
     "PRECHECK_BLACKLIST_CACHE_REJECTED": "加黑缓存刷新失败",
     "PRECHECK_BLACKLIST_READBACK_FAILED": "加黑回读失败",
+    "PRECHECK_BLACKLIST_PARTIAL": "加黑部分生效待确认",
     "AD_REPLAY_FAILED": "回放失败",
     "REPLAY_TIMEOUT": "回放失败",
     "REPLAY_NOT_TRIGGERED": "广告未触发待验证",
@@ -224,6 +238,13 @@ _AUTOMATION_CODE_STATUSES = {
     # package crash.
     "APP_EXITED_DURING_AUTOMATION": "启动待复检",
     "APP_LAUNCH_NOT_CONFIRMED": "启动失败",
+    "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
+    "DETECTION_STAGE_TIMEOUT": "检测超时待复检",
+    "INJECTION_NETWORK_REVIEW": "注入网络异常待复检",
+    "APP_LAUNCH_ENTRY_REVIEW": "启动入口待复检",
+    "DETECTION_LOG_INCOMPLETE": "日志采集待复检",
+    "APP_LICENSE_CHECK_FAILED": "启动待复检",
+    "NETWORK_BLOCKING_DIALOG": "网络异常，暂不适配",
     "AUTOMATION_FAILED": "自动化失败",
 }
 
@@ -456,13 +477,21 @@ def classify_precheck_workflow_stages(
                         else:
                             rewarded_replay_status = value
                 final_business_status = "聚合适配成功"
-            elif code == "NON_GAME_AGGREGATION_EMPTY":
+            elif code in {"NON_GAME_AGGREGATION_EMPTY", "AGGREGATION_TYPE_EMPTY_NOT_ADAPTED"}:
                 aggregation_detection_status = _non_game_empty_status(text)
                 final_business_status = aggregation_detection_status
+                if code == "AGGREGATION_TYPE_EMPTY_NOT_ADAPTED":
+                    backend_submission_status = "提交成功"
+                    interstitial_replay_status = "未执行"
+                    rewarded_replay_status = "未执行"
             elif code == "UNSUPPORTED_ATTRIBUTION":
                 aggregation_detection_status = "参数已识别"
                 backend_submission_status = "提交成功"
                 final_business_status = "其他归因"
+            elif code == "TRADPLUS_AD_IDS_EMPTY_NOT_ADAPTED":
+                aggregation_detection_status = "TradPlus聚合已识别，广告ID为空"
+                backend_submission_status = "备注已提交"
+                final_business_status = "TradPlus聚合未识别出聚合广告id，暂不适配"
             elif code == "UNSUPPORTED_AGGREGATION":
                 aggregation_detection_status = "TradPlus暂不适配"
                 backend_submission_status = "参数已清空"
@@ -496,10 +525,17 @@ def classify_precheck_workflow_stages(
                 "REPLAY_ENVIRONMENT_REVIEW",
                 "LOGCAT_ENDED",
                 "APP_RUNTIME_INJECTION_FAILED",
+                "SDK_INITIALIZATION_NOT_READY",
+                "ADMOB_MODULE_ISOLATION", "ADMOB_MODULE_LOAD_FAILED",
+                "ADMOB_COMPAT_RESTORE_FAILED", "ADMOB_COMPAT_VERIFIED_REVIEW",
+                "ADMOB_COMPAT_UNVERIFIED_REVIEW",
                 "REPLAY_EXCEPTION",
             }:
                 interstitial_replay_status = "环境异常待复检"
                 rewarded_replay_status = "环境异常待复检"
+                final_business_status = ""
+            elif code == "MANUAL_CHECK_REQUIRED":
+                aggregation_detection_status = "待人工检查"
                 final_business_status = ""
             elif code in {
                 "AGGREGATION_TYPE_EMPTY",
@@ -552,6 +588,13 @@ def classify_precheck_workflow_stages(
                 "G99_APP_CRASHED",
                 "APP_EXITED_DURING_AUTOMATION",
                 "APP_LAUNCH_NOT_CONFIRMED",
+                "APP_FOREGROUND_NOT_CONFIRMED",
+                "DETECTION_STAGE_TIMEOUT",
+                "DETECTION_LOG_INCOMPLETE",
+                "INJECTION_NETWORK_REVIEW",
+                "APP_LAUNCH_ENTRY_REVIEW",
+                "APP_LICENSE_CHECK_FAILED",
+                "NETWORK_BLOCKING_DIALOG",
                 "AUTOMATION_FAILED",
             }:
                 final_business_status = _AUTOMATION_CODE_STATUSES.get(
@@ -2080,6 +2123,8 @@ def build_precheck_asana_comment(result: dict) -> str:
         "THIRD_PARTY_CHECK_FAILED": "第三方下载或安装未成功，保留待确认",
         "IAP_ONLY": "应用内购，无广告，加黑",
         "JAPANESE_PACKAGE": "日本包体，加黑",
+        "GOOGLE_LOGIN_REVIEW": "Google 登录待人工确认：请人工检查游客、跳过或其他免登录入口；本轮仅记录 Asana，不修改后台、A2 开关或包缓存",
+        "LOGIN_ENTRY_REVIEW": "登录入口待复检：请人工确认免登录入口；本轮仅记录 Asana，不修改后台、A2 开关或包缓存",
         "NO_ADS_OR_IAP": "未发现广告或应用内购标识，继续下载安装并自动适配（不加黑）",
         "DEVICE_UNSUPPORTED": "当前设备暂不支持此应用，跳过适配",
         "COUNTRY_UNSUPPORTED": "当前账号所在国家或地区不支持下载此应用，跳过适配",
@@ -2100,6 +2145,18 @@ def build_precheck_asana_comment(result: dict) -> str:
     lines = [marker, message]
     if package_name:
         lines.append(f"包名：{package_name}")
+    backend = result.get("backend_blacklist") or {}
+    if code in {"IAP_ONLY", "JAPANESE_PACKAGE", "ALL_NETWORK_NO_PACKAGE"} and backend:
+        if backend.get('a2_disable_verified') is True:
+            lines.append('后台回读：A2 已关闭（a2_open=false）')
+        if 'reason_verified' in backend:
+            lines.append('后台原因：' + ('Block 原因已确认' if backend['reason_verified'] else 'Block 原因未确认'))
+        elif backend.get('ok') and backend.get('a2_disable_verified') is True:
+            lines.append('后台回读：Block 原因已确认')
+        if 'cache_refresh_verified' in backend:
+            lines.append('包缓存：' + ('刷新已确认' if backend['cache_refresh_verified'] else '刷新未确认'))
+        if not backend.get('ok'):
+            lines.append('后台同步待确认：' + str(backend.get('message') or '需要补查'))
     detail = str(result.get("detail") or "").strip()
     if detail:
         lines.append(f"识别说明：{detail}")
@@ -2113,14 +2170,17 @@ def build_precheck_asana_comment(result: dict) -> str:
 
 
 RESETTABLE_PRECHECK_STATUSES = frozenset({
-    "自动化失败", "待人工检查", "待人工", "待处理", "第三方下载待确认",
+    "Google登录待人工确认",
+    "登录入口待复检",
+    "自动化失败", "待人工检查", "待人工", "待处理", "第三方下载待确认", "加黑状态待核验",
     "APKCombo有包", "APKCombo待确认", "APKPure待确认",
-    "包体闪退", "启动失败", "启动待复检", "安装失败", "回放失败",
+    "包体闪退", "启动失败", "启动待复检", "前台状态待复检", "自动化检测异常", "检测超时待复检", "日志采集待复检", "注入网络异常待复检", "安装失败", "回放失败",
     "参数待确认", "聚合id识别为空", "聚合类型识别为空", "非游戏参数为空",
     "af_key为空", "AppLovin SDK Key为空，暂不适配",
     "后台提交失败", "后台回读待确认", "缓存清除失败",
     "广告未触发待验证", "广告展示待验证", "回放环境待复检",
     "聚合推断待复检", "MAX推断待复检", "TradPlus暂不适配",
+    "TradPlus聚合未识别出聚合广告id，暂不适配",
 })
 
 

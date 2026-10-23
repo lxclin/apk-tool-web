@@ -238,3 +238,221 @@ def test_external_read_limit_applies_even_to_unreadable_strategies(database):
     with pytest.raises(ValueError, match='limit exceeded'):
         extract_topon_strategies(database, index, unreadable)
     assert len(reads) == 16
+
+
+def unknown_fields(config=True):
+    from adb_pusher import parse_autodetector_fields
+    return parse_autodetector_fields([
+        'ZGSDK.AutoDetector: 开始聚合平台检测...',
+        f'ZGSDK.mDetector: TopOn: 0 (有TopOn配置: {str(config).lower()})',
+        'ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台',
+        'ZGSDK.AutoDetector: 初始页面Activity: com.example.Main',
+        'ZGSDK.AutoDetector: 应用类型: Flutter',
+        'ZGSDK.AutoDetector: AppLovin:',
+        'ZGSDK.AutoDetector: SDK Key: 未找到',
+        'ZGSDK.AutoDetector: IronSource:',
+        'ZGSDK.AutoDetector: 激励视频聚合id: video',
+        'ZGSDK.AutoDetector: 插屏聚合id: inter',
+        'ZGSDK.AutoDetector: 归因平台: [AppsFlyer, Adjust]',
+    ])
+
+
+def test_unknown_platform_current_hint_recovers_from_verified_strategy(database):
+    from automation_adaptation import detection_field_issue
+    f = unknown_fields()
+    assert f['_topon_config_candidate']
+    assert '有TopOn配置: true' in f['完整日志']
+    run, _ = device_runner(database)
+    supplement_family_config(f, 'adb', '10001', runner=run)
+    assert f['_aggregation_platform_corrected'] == 'unknown_to_topon_config'
+    assert f['_raw_aggregation_verdict'] == '未检测到主要聚合平台'
+    assert f['插屏聚合id'] == 'ninter01' and f['激励视频聚合id'] == 'nreward1'
+    assert detection_field_issue(f) is None
+    assessment = build_aggregation_assessment(f)
+    assert assessment['method'] == '目标包TopOn配置补查'
+    assert assessment['auto_submit']
+    assert build_backend_submission_payload(f, 'com.example.game')['aggr_platform'] == 'topon'
+
+
+@pytest.mark.parametrize('config', [False, None])
+def test_no_positive_config_hint_does_not_probe_from_sdk_names(database, config):
+    f = unknown_fields(False)
+    if config is None:
+        f.pop('_topon_config_candidate', None)
+    f['SDK列表'].append({'名称': 'TopOn', 'key': ''})
+    supplement_family_config(f, 'adb', '10001', runner=lambda *a, **k: pytest.fail('SDK only'))
+    assert f['最终判断'] == '未检测到主要聚合平台'
+
+
+def test_hint_is_limited_to_latest_round_and_latest_value():
+    from adb_pusher import parse_autodetector_fields
+    yes = 'ZGSDK.mDetector: TopOn: 0 (有TopOn配置: true)'
+    no = 'ZGSDK.mDetector: TopOn: 0 (有TopOn配置: false)'
+    assert not parse_autodetector_fields([yes, no])['_topon_config_candidate']
+    assert '_topon_config_candidate' not in parse_autodetector_fields([
+        yes, 'ZGSDK.AutoDetector: 开始聚合平台检测...',
+        'ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台'])
+
+
+@pytest.mark.parametrize('extra', [
+    {'最终判断': 'MAX聚合'}, {'_aggregation_evidence_conflict': 'conflict'},
+    {'插屏聚合id': 'other-unit'}, {'AppLovin SDK Key': 'other-key'},
+    {'_runtime_code': 'LOGCAT_ENDED'},
+])
+def test_unknown_topon_probe_does_not_override_other_evidence(extra):
+    f = unknown_fields(); f.update(extra)
+    before = dict(f)
+    supplement_family_config(f, 'adb', '10001', runner=lambda *a, **k: pytest.fail('protected'))
+    assert f == before
+
+
+@pytest.mark.parametrize('shared,failed', [(True, False), (False, True)])
+def test_unknown_topon_probe_failure_stays_reviewable_not_white(database, shared, failed):
+    from automation_adaptation import detection_field_issue, non_game_empty_backend_note
+    f = unknown_fields(); f['_google_play_installs'] = 1000
+    run, _ = device_runner(database, shared_uid=shared, fail_reads=failed)
+    supplement_family_config(f, 'adb', '10001', runner=run)
+    assert f['最终判断'] == '未检测到主要聚合平台'
+    assert detection_field_issue(f)[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+    assert non_game_empty_backend_note(f) == ''
+    assert not f['插屏聚合id'] and not f['激励视频聚合id']
+
+
+def test_unknown_topon_empty_strategy_does_not_promote(database):
+    f = unknown_fields()
+    run, _ = device_runner(database)
+    def empty(args, **kwargs):
+        if args[-1].endswith('.kva'):
+            return SimpleNamespace(returncode=0, stdout=pack([]))
+        return run(args, **kwargs)
+    supplement_family_config(f, 'adb', '10001', runner=empty)
+    assert f['最终判断'] == '未检测到主要聚合平台'
+    assert not f.get('_aggregation_platform_corrected')
+
+
+def test_unknown_topon_multiple_app_scopes_do_not_promote(database, tmp_path):
+    path = tmp_path / 'multiple.db'; path.write_bytes(database)
+    with sqlite3.connect(path) as connection:
+        connection.execute("insert into sdkconfig values('appDEF','AP_SY','{}')")
+    f = unknown_fields()
+    run, _ = device_runner(path.read_bytes())
+    supplement_family_config(f, 'adb', '10001', runner=run)
+    assert f['最终判断'] == '未检测到主要聚合平台'
+    assert '未唯一确定' in f['_topon_config_read']
+
+
+INIT_LINE = 'I TUFlutterBridge: initThinkUpSDK: appABC123, secretkey12345678901234567890'
+
+
+def init_only_fields():
+    from adb_pusher import parse_autodetector_fields
+    return parse_autodetector_fields([
+        'ZGSDK.AutoDetector: 开始聚合平台检测...', INIT_LINE,
+        'ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台',
+        'ZGSDK.AutoDetector: 初始页面Activity: com.example.Main',
+        'ZGSDK.AutoDetector: 应用类型: Flutter',
+        'ZGSDK.AutoDetector: 归因平台: [AppsFlyer, Adjust]',
+    ])
+
+
+def test_thinkup_init_call_is_review_evidence_not_platform_or_success():
+    from automation_adaptation import detection_field_issue, non_game_empty_backend_note, has_aggregation_type
+    f = init_only_fields()
+    assert f['_topon_init_call_detected']
+    assert not has_aggregation_type(f)
+    f['_google_play_installs'] = 1000
+    assert detection_field_issue(f) == ('AGGREGATION_RESULT_INCOMPLETE', '检测到 ThinkUp/TopOn 初始化调用，参数待验证')
+    assert not non_game_empty_backend_note(f)
+    f['_google_play_installs'] = 1000000
+    assert not non_game_empty_backend_note(f)
+    a = build_aggregation_assessment(f)
+    assert not a['auto_submit']
+    assert a['method'] == 'ThinkUp/TopOn初始化调用（待验证）'
+    text = format_aggregation_fields(f) + format_detection_review_evidence(f) + f['完整日志']
+    assert '检测到 ThinkUp/TopOn 初始化调用，参数待验证' in text
+    assert 'secretkey12345678901234567890' not in text
+    assert 'appABC123' not in text
+
+
+@pytest.mark.parametrize('line', [
+    'D ZygoteHoleImpl.App: SDK init TopOn',
+    'Dex静态检测到 TopOn: classes.dex',
+    'TUFlutterBridge: initThinkUpSDK: , ',
+    'TUFlutterBridge: initThinkUpSDK failed',
+    'OtherTag: initThinkUpSDK: appABC123, secretkey12345678901234567890',
+])
+def test_sdk_or_failed_or_empty_init_text_does_not_create_invocation_evidence(line):
+    from adb_pusher import parse_autodetector_fields
+    assert not parse_autodetector_fields([line]).get('_topon_init_call_detected')
+
+
+def test_previous_round_thinkup_init_call_is_not_reused():
+    from adb_pusher import parse_autodetector_fields
+    f = parse_autodetector_fields([INIT_LINE, 'ZGSDK.AutoDetector: 开始聚合平台检测...',
+                                  'ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台'])
+    assert not f.get('_topon_init_call_detected')
+
+
+def test_init_only_triggers_probe_but_only_valid_config_can_promote(database):
+    run, calls = device_runner(database)
+    f = init_only_fields()
+    supplement_family_config(f, 'adb', '10001', runner=run)
+    assert calls
+    assert f['_aggregation_platform_corrected'] == 'unknown_to_topon_config'
+    assert f['插屏聚合id'] == 'ninter01'
+    assert build_aggregation_assessment(f)['auto_submit']
+
+
+def test_init_only_unreadable_config_stays_pending(database):
+    from automation_adaptation import detection_field_issue
+    run, _ = device_runner(database, fail_reads=True)
+    f = init_only_fields()
+    supplement_family_config(f, 'adb', '10001', runner=run)
+    assert not f.get('_aggregation_platform_corrected')
+    assert detection_field_issue(f)[1] == '检测到 ThinkUp/TopOn 初始化调用，参数待验证'
+    assert not build_aggregation_assessment(f)['auto_submit']
+
+
+def test_init_call_from_another_process_is_not_attributed_to_target():
+    from adb_pusher import parse_autodetector_fields
+    f = parse_autodetector_fields([
+        '10-14 15:00:00.000 100 100 I ZGSDK.AutoDetector: 开始聚合平台检测...',
+        '10-14 15:00:01.000 200 200 I '+INIT_LINE,
+        '10-14 15:00:02.000 100 100 I ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台',
+    ])
+    assert not f.get('_topon_init_call_detected')
+
+
+def test_manual_copy_includes_pending_init_without_secret():
+    from gui import APKToolApp
+    from unittest.mock import MagicMock
+    app = object.__new__(APKToolApp)
+    app._copy_to_clipboard = MagicMock()
+    app._copy_all_fields(init_only_fields())
+    text = app._copy_to_clipboard.call_args.args[0]
+    assert '检测到 ThinkUp/TopOn 初始化调用，参数待验证' in text
+    assert 'secretkey12345678901234567890' not in text
+
+
+def test_pending_init_is_visible_in_final_display_without_mutating_platform():
+    from automation_adaptation import aggregation_verdict_display, has_aggregation_type
+    f = init_only_fields()
+    original = f['最终判断']
+    expected = '待确认（检测到 ThinkUp/TopOn 初始化调用，参数待验证）'
+    assert aggregation_verdict_display(f) == expected
+    assert f['最终判断'] == original
+    assert '最终判断:'+expected in format_aggregation_fields(f)
+    assert not has_aggregation_type(f)
+    assert not build_aggregation_assessment(f)['auto_submit']
+    f['最终判断'] = 'MAX聚合'
+    assert aggregation_verdict_display(f) == 'MAX聚合'
+
+
+def test_secmtp_layout_resolves_with_existing_strict_strategy_parser(database):
+    run,calls=device_runner(database)
+    f=unknown_fields();f['_topon_sdk_candidate']=True
+    supplement_family_config(f,'adb','10001',runner=run)
+    assert f['插屏聚合id']=='ninter01' and f['激励视频聚合id']=='nreward1'
+    assert any(c[-1].endswith('/databases/secmtp.db') for c in calls)
+    assert 'secmtp_place_data_tkv' in f['广告ID来源详情']['插屏聚合id']['path']
+    assert not f.get('_topon_presets_pending_validation')

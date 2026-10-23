@@ -13,7 +13,7 @@ from auto_asana.main import generate_target_dates, parse_asana_precheck_task
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 AGGREGATION_SUCCESS_RE = re.compile(
-    r"聚合(?:适配|测试)?(?:验证)?(?:已)?(?:成功|通过|完成)|聚合(?:适配)?已完成",
+    r"聚合(?:适配|测试|回放)?(?:验证)?(?:已)?(?:成功|通过|完成)|聚合(?:适配)?已完成",
     re.I,
 )
 ACTION_SUCCESS_RE = re.compile(
@@ -46,6 +46,9 @@ AUTOMATION_CODE_RE = re.compile(
     r"^【APK Tool\s*自动化适配：([A-Z0-9_]+)】", re.I
 )
 REVIEW_AUTOMATION_CODES = frozenset({
+    "MANUAL_CHECK_REQUIRED",
+    "AGGREGATION_TYPE_EMPTY",
+    "AD_IDS_EMPTY",
     "REPLAY_NOT_TRIGGERED",
     "REPLAY_UNVERIFIED",
     "INFERRED_REPLAY_UNVERIFIED",
@@ -354,6 +357,8 @@ def summarize_issue_reasons(
         counts[key] = counts.get(key, 0) + 1
     ordered_keys = [key for key, _label, _pattern in ISSUE_REASON_RULES]
     ordered_keys.extend(key for key in counts if key.startswith("other:"))
+    # Largest categories first; preserve the existing order for equal counts.
+    ordered_keys.sort(key=lambda key: -counts.get(key, 0))
     return [
         {"key": key, "label": labels[key], "count": counts[key]}
         for key in ordered_keys
@@ -408,7 +413,7 @@ def classify_task_comments(
         automation_match = AUTOMATION_CODE_RE.match(text.strip())
         if automation_match:
             code = automation_match.group(1).upper()
-            if code == "AGGREGATION_RESULT_INCOMPLETE" and "冲突" in text:
+            if code == "AGGREGATION_RESULT_INCOMPLETE" and re.search(r"聚合(?:平台)?(?:证据|结果|判断)?冲突", AUTOMATION_MARKER_RE.sub("", text).strip().splitlines()[0]):
                 aggregation_state = "review"
                 aggregation_reason = "聚合平台证据冲突，待复检确认"
                 continue
@@ -416,9 +421,17 @@ def classify_task_comments(
                 aggregation_state = "review"
                 aggregation_reason = "未提取到真实聚合广告位，待确认"
                 continue
-            if code in REVIEW_AUTOMATION_CODES:
+            if code == "AGGREGATION_RESULT_INCOMPLETE":
+                aggregation_state = "review"
+                aggregation_reason = "聚合参数识别不完整，待人工检查"
+                continue
+            if (code in REVIEW_AUTOMATION_CODES and not (code in {"AGGREGATION_TYPE_EMPTY", "AD_IDS_EMPTY"}
+                    and _is_aggregation_issue(text))):
                 aggregation_state = "review"
                 aggregation_reason = {
+                    "MANUAL_CHECK_REQUIRED": "检测现象已备注，待人工检查",
+                    "AGGREGATION_TYPE_EMPTY": "聚合类型未识别，待人工检查",
+                    "AD_IDS_EMPTY": "广告ID未识别，待人工检查",
                     "REPLAY_NOT_TRIGGERED": "广告未触发，待人工验证",
                     "REPLAY_UNVERIFIED": "广告展示未验证，待复测",
                     "INFERRED_REPLAY_UNVERIFIED": "聚合推断未验证，待人工复检",
@@ -430,6 +443,13 @@ def classify_task_comments(
             if structured_reason:
                 aggregation_state = "not_adapted"
                 aggregation_reason = structured_reason
+        if (not automation_match and AGGREGATION_CONTEXT_RE.search(text)
+                and re.search(r'待人工(?:验证|检查|确认)|需要人工(?:检查|确认|验证)', text)
+                and not _is_aggregation_issue(text) and not AGGREGATION_SUCCESS_RE.search(text)
+                and not ("动作适配" in text and "聚合" not in text)):
+            aggregation_state = "review"
+            aggregation_reason = "检测现象待人工检查"
+            continue
         if AGGREGATION_SUCCESS_RE.search(text):
             aggregation_state = "success"
             aggregation_reason = ""
@@ -459,12 +479,14 @@ def render_daily_summary(
     action_issues: list[dict[str, str]] | None = None,
 ) -> str:
     action_issues = action_issues or []
+    aggregation_success = list(dict.fromkeys(p.strip() for p in aggregation_success if p and p.strip()))
+    action_success = list(dict.fromkeys(p.strip() for p in action_success if p and p.strip()))
+    latest = {item['package_name']: item for item in issues if item.get('package_name')}
+    issues = [item for item in latest.values() if item.get('state') in {'not_adapted', 'blacklist'}]
     not_adapted_summary = _format_issue_state_summary(
         issues, "not_adapted", "暂不适配"
     )
     blacklist_summary = _format_issue_state_summary(issues, "blacklist", "加黑")
-    review_count = sum(item.get("state") == "review" for item in issues)
-    review_summary = f"；{review_count}个待人工验证" if review_count else ""
     lines = [
         f"【{target_date.month}.{target_date.day}】",
         f"完成{len(aggregation_success)}个聚合适配",
@@ -472,7 +494,7 @@ def render_daily_summary(
         "",
         (
             f"{len(issues)}个聚合适配问题:"
-            f"{not_adapted_summary}；{blacklist_summary}{review_summary}"
+            f"{not_adapted_summary}；{blacklist_summary}"
         ),
         "",
     ]
@@ -526,32 +548,41 @@ def generate_daily_asana_summary(client, project_gid: str, target_date: date) ->
     action_issues: list[dict[str, str]] = []
     issues: list[dict[str, str]] = []
     scanned_comments = 0
+    package_comments = {}
+    skipped_task_gids = []
+    reviews = []
     for raw_task in tasks:
         task = parse_asana_precheck_task(raw_task)
         stories = client.stories.get_stories_for_task(
-            task.gid,
-            opt_fields=["text", "resource_subtype", "type", "created_at"],
-        )
+            task.gid, opt_fields=["text", "resource_subtype", "type", "created_at"])
         comments = comments_for_date(stories, target_date)
         scanned_comments += len(comments)
-        result = classify_task_comments(task.package_name, comments)
+        if not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+', task.package_name or ''):
+            skipped_task_gids.append(task.gid)
+            continue
+        package_comments.setdefault(task.package_name, []).extend(comments)
+    for package_name, comments in package_comments.items():
+        comments.sort(key=lambda item: item.created_at)
+        result = classify_task_comments(package_name, comments)
         if result["aggregation_state"] == "success":
-            aggregation_success.append(task.package_name)
-        elif result["aggregation_state"] in {"not_adapted", "blacklist", "review"}:
+            aggregation_success.append(package_name)
+        elif result["aggregation_state"] in {"not_adapted", "blacklist"}:
             issues.append(
                 {
-                    "package_name": task.package_name,
+                    "package_name": package_name,
                     "state": result["aggregation_state"],
                     "reason": result["aggregation_reason"],
                 }
             )
+        elif result["aggregation_state"] == "review":
+            reviews.append({"package_name": package_name, "reason": result["aggregation_reason"]})
         if result["action_success"]:
-            action_success.append(task.package_name)
+            action_success.append(package_name)
         elif result["action_issue"]:
             action_issues.append(
                 {
                     "package_name": (
-                        result["action_package_name"] or task.package_name
+                        result["action_package_name"] or package_name
                     ),
                     "reason": result["action_issue"],
                 }
@@ -566,7 +597,9 @@ def generate_daily_asana_summary(client, project_gid: str, target_date: date) ->
         "issue_count": len(issues),
         "not_adapted_count": sum(item["state"] == "not_adapted" for item in issues),
         "blacklist_count": sum(item["state"] == "blacklist" for item in issues),
-        "review_count": sum(item["state"] == "review" for item in issues),
+        "review_count": len(reviews),
+        "review_tasks": reviews,
+        "skipped_task_gids": skipped_task_gids,
         "not_adapted_categories": summarize_issue_reasons(
             issues, "not_adapted"
         ),

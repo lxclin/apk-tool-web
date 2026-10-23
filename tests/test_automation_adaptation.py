@@ -26,6 +26,7 @@ from automation_adaptation import (
     derive_backend_submit_url,
     merge_aggregation_fields_into_notes,
     non_game_empty_backend_note,
+    empty_aggregation_download_note,
     requires_af_key,
     clear_backend_adaptation_via_api,
     submit_backend_via_api,
@@ -116,6 +117,28 @@ def test_formats_google_play_installs_with_w_unit(installs, expected):
     assert format_google_play_install_count_cn(installs) == expected
 
 
+@pytest.mark.parametrize("installs,count", [(180000, "18w"), (1000000, "100w"), (5000000, "500w"), (1250000, "125w")])
+def test_empty_aggregation_terminal_note_uses_downloads_in_w(installs, count):
+    fields = {"应用类型": "Unity", "最终判断": "未检测到主要聚合平台",
+              "归因平台": "AppsFlyer, Adjust", "_google_play_installs": installs}
+    expected = f"聚合类型识别为空（下载量已经超过{count}），暂不适配"
+    assert empty_aggregation_download_note(fields) == expected
+    assert non_game_empty_backend_note(fields) == expected
+    assert detection_field_issue(fields) == ("AGGREGATION_TYPE_EMPTY", expected)
+
+
+@pytest.mark.parametrize("extra", [
+    {"_google_play_installs": None}, {"_google_play_installs": 1000},
+    {"AppLovin SDK Key": "valid-key"}, {"插屏聚合id": "real-id"},
+    {"最终判断": "MAX聚合"}, {"_aggregation_evidence_conflict": "conflict"},
+    {"_runtime_code": "LOGCAT_ENDED"},
+])
+def test_download_note_does_not_turn_unknown_or_partial_results_terminal(extra):
+    fields = {"应用类型": "Unity", "_google_play_installs": 1000000, **extra}
+    assert empty_aggregation_download_note(fields) == ""
+    assert non_game_empty_backend_note(fields) == ""
+
+
 def test_cache_get_retries_ssl_with_trusted_system_ca_without_disabling_verify():
     session = MagicMock()
     response = MagicMock()
@@ -188,15 +211,15 @@ def test_formats_runtime_admob_id_source_confidence_and_candidates():
     fields["广告ID识别来源"] = "admob_runtime_log_correlation"
     fields["广告ID识别置信度"] = "中高"
     fields["AdMob运行时候选ID"] = [
-        "ca-app-pub-1/2",
-        "ca-app-pub-1/3",
+        "ca-app-pub-0000000000000001/0000000002",
+        "ca-app-pub-0000000000000001/0000000003",
     ]
 
     text = format_aggregation_fields(fields)
 
     assert "广告ID识别方式:AdMob运行期日志关联" in text
     assert "广告ID识别置信度:中高" in text
-    assert "运行时候选广告ID:ca-app-pub-1/2, ca-app-pub-1/3" in text
+    assert "运行时候选广告ID:ca-app-pub-0000000000000001/0000000002, ca-app-pub-0000000000000001/0000000003" in text
 
 
 def test_formats_generic_runtime_id_source_and_candidates():
@@ -725,8 +748,8 @@ def test_tradplus_app_id_without_ad_units_cannot_submit():
         "激励视频聚合id": "video",  # Other SDK symbolic placements are not TradPlus IDs.
         "插屏聚合id": "inter",
     }
-    assert detection_field_issue(fields)[0] == "AD_IDS_EMPTY"
-    assert build_aggregation_assessment(fields)["auto_submit"] is False
+    assert detection_field_issue(fields)[0] == "TRADPLUS_AD_IDS_EMPTY_NOT_ADAPTED"
+    assert build_aggregation_assessment(fields)["submit_mode"] == "note_only"
     session = MagicMock()
     result = submit_backend_via_api(
         fields, "com.demo", api_url="https://example.test/cp_adapt/list",
@@ -743,7 +766,7 @@ def test_old_tradplus_unsupported_result_is_reconciled_to_current_rules():
     assert result["ok"] is True
     fields["插屏聚合id"] = ""
     result = reconcile_detection_result({"ok": False, "code": "UNSUPPORTED_AGGREGATION", "fields": fields})
-    assert result["code"] == "AD_IDS_EMPTY"
+    assert result["code"] == "TRADPLUS_AD_IDS_EMPTY_NOT_ADAPTED"
 
 
 def test_empty_verdict_symbolic_pair_requires_recheck_without_submission():
@@ -763,7 +786,7 @@ def test_empty_verdict_symbolic_pair_requires_recheck_without_submission():
     )
     assert result["ok"] is False
     assert result["attempts"] == 2
-    assert result["code"] == "AGGREGATION_RESULT_INCOMPLETE"
+    assert result["code"] == "AGGREGATION_TYPE_EMPTY"
     assert not result["fields"].get("_aggregation_type_inferred")
     restart.assert_called_once()
     assert not build_aggregation_assessment(result["fields"])["auto_submit"]
@@ -842,11 +865,11 @@ def test_reconcile_does_not_promote_symbolic_pair_to_success():
     )
 
     assert result["ok"] is False
-    assert result["code"] == "AGGREGATION_RESULT_INCOMPLETE"
+    assert result["code"] == "AGGREGATION_TYPE_EMPTY"
     assert not result["fields"].get("_aggregation_type_inferred")
 
 
-def test_reconcile_symbolic_pair_remains_incomplete():
+def test_reconcile_symbolic_pair_without_install_count_remains_empty():
     from automation_adaptation import reconcile_detection_result
 
     fields = {
@@ -869,7 +892,7 @@ def test_reconcile_symbolic_pair_remains_incomplete():
     )
 
     assert result["ok"] is False
-    assert result["code"] == "AGGREGATION_RESULT_INCOMPLETE"
+    assert result["code"] == "AGGREGATION_TYPE_EMPTY"
     assert not result["fields"].get("_aggregation_type_inferred")
 
 
@@ -955,7 +978,7 @@ def test_negative_verdict_does_not_allow_symbolic_ironsource_fallback():
     assert fields["最终判断"] == ""
     assert not fields.get("_aggregation_type_inferred")
     assert fields["_raw_aggregation_verdict"] == "未检测到主要聚合平台"
-    assert detection_field_issue(fields)[0] == "AGGREGATION_RESULT_INCOMPLETE"
+    assert detection_field_issue(fields)[0] == "AGGREGATION_TYPE_EMPTY"
 
 
 def test_negative_verdict_without_symbolic_ids_is_not_a_valid_aggregation_type():
@@ -1573,11 +1596,7 @@ def test_inferred_replay_failure_clears_all_backend_fields_and_keeps_note():
     ("result_code", "package_name", "reason"),
     [
         ("IAP_ONLY", "com.iap.game", "应用内购，无广告，加黑"),
-        (
-            "GOOGLE_LOGIN_REQUIRED",
-            "com.google.login.game",
-            "需要 Google 登录且无免登录入口，加黑",
-        ),
+        ("JAPANESE_PACKAGE", "com.jp.game", "日本包体，加黑"),
         (
             "ALL_NETWORK_NO_PACKAGE",
             "com.no.package.game",
@@ -1591,6 +1610,7 @@ def test_precheck_blacklist_preserves_record_submits_reason_and_clears_cache(
     session = MagicMock()
     existing = {
         "package_name": package_name,
+        "a2_open": True,
         "aggr_platform": None,
         "attribution_platform": None,
         "aggr_chaping_id": None,
@@ -1610,6 +1630,7 @@ def test_precheck_blacklist_preserves_record_submits_reason_and_clears_cache(
     submitted = {
         **existing,
         "block_ps": reason,
+        "a2_open": False,
         "user_name": "rain",
     }
     submit = MagicMock()
@@ -1638,8 +1659,24 @@ def test_precheck_blacklist_preserves_record_submits_reason_and_clears_cache(
     submit_request = session.post.call_args_list[1]
     assert submit_request.args[0].endswith("/s10_package_info")
     assert submit_request.kwargs["json"]["block_ps"] == reason
+    assert submit_request.kwargs["json"]["a2_open"] is False
+    assert result["a2_disable_verified"] is True
     assert submit_request.kwargs["json"]["ps"] == "旧备注"
     assert session.get.call_args.kwargs["params"] == {"package_name": package_name}
+
+
+@pytest.mark.parametrize("code", ["GOOGLE_LOGIN_REQUIRED", "GOOGLE_LOGIN_REVIEW", "LOGIN_ENTRY_REVIEW"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_login_review_cannot_call_any_backend_endpoint(code, nested):
+    session = MagicMock()
+    result = submit_precheck_blacklist_via_api(
+        {"code": "IAP_ONLY" if nested else code, "package_name": "com.google.login.game",
+         "launch_result": {"code": code} if nested else {}},
+        api_url="http://example.test/cp_adapt/list", x_token="x", token="fixed", session=session,
+    )
+    assert result["code"] == "LOGIN_REVIEW_ASANA_ONLY"
+    session.post.assert_not_called()
+    session.get.assert_not_called()
 
 
 def test_precheck_blacklist_rejects_non_blacklist_result():
@@ -1660,7 +1697,7 @@ def test_precheck_blacklist_finds_and_reads_back_package_on_second_page():
     first = [{"package_name": f"com.other.app{i}"} for i in range(999)]
     existing = {"package_name": package, "ps": "保留备注"}
     reason = "应用内购，无广告，加黑"
-    submitted = {**existing, "block_ps": reason}
+    submitted = {**existing, "block_ps": reason, "a2_open": False}
 
     def response(records, total=1074):
         r = MagicMock()
@@ -2242,6 +2279,41 @@ def test_low_install_with_ad_id_or_sdk_key_is_not_called_white_package():
 
     assert detection_field_issue(with_id)[0] == "AGGREGATION_RESULT_INCOMPLETE"
     assert detection_field_issue(with_sdk_key)[0] == "AGGREGATION_RESULT_INCOMPLETE"
+
+
+@pytest.mark.parametrize(
+    "extra,expected_code",
+    [
+        ({}, "SUSPECTED_WHITE_PACKAGE"),
+        ({"_google_play_installs": 180000}, "AGGREGATION_TYPE_EMPTY"),
+        ({"_google_play_installs": None}, "AGGREGATION_TYPE_EMPTY"),
+        ({"插屏聚合id": "real-interstitial"}, "AGGREGATION_RESULT_INCOMPLETE"),
+        ({"AppLovin SDK Key": "real-key"}, "AGGREGATION_RESULT_INCOMPLETE"),
+        ({"_aggregation_evidence_conflict": "平台冲突"}, "AGGREGATION_RESULT_INCOMPLETE"),
+    ],
+)
+def test_rejected_symbolic_ids_do_not_veto_white_package_rule(extra, expected_code):
+    from adb_pusher import parse_autodetector_fields
+
+    fields = parse_autodetector_fields([
+        "ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台",
+        "ZGSDK.AutoDetector: 初始页面Activity: com.wise.rare.fly.crane.MainActivity",
+        "ZGSDK.AutoDetector: 应用类型: Native",
+        "ZGSDK.AutoDetector: AppLovin:",
+        "ZGSDK.AutoDetector: SDK Key: 未找到",
+        "ZGSDK.AutoDetector: IronSource:",
+        "ZGSDK.AutoDetector: 激励视频聚合id: video",
+        "ZGSDK.AutoDetector: 插屏聚合id: inter",
+        "ZGSDK.AutoDetector: 归因平台: [AppsFlyer, Adjust]",
+    ])
+    apply_aggregation_type_fallback(fields)
+    fields.update(_google_play_installs=1000, _google_play_installs_text="1K+")
+    fields.update(extra)
+
+    assert fields["_symbolic_ad_ids_rejected"]
+    assert not has_aggregation_type(fields)
+    assert not fields.get("_aggregation_type_inferred")
+    assert detection_field_issue(fields)[0] == expected_code
 
 
 @pytest.mark.parametrize("installs,expected", [(10000, "SUSPECTED_WHITE_PACKAGE"), (180000, "AGGREGATION_RESULT_INCOMPLETE")])

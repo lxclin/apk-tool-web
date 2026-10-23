@@ -221,13 +221,15 @@ class TestMandatoryGoogleLoginDetection:
             self._node("Sign in with Google"),
             self._node("Already have an account? Log in"),
         ]
-        with patch("adb_pusher.collect_device_ui_nodes", return_value=nodes):
+        with patch("adb_pusher.collect_device_ui_nodes", return_value=nodes), \
+             patch("adb_pusher.collect_device_ocr_text", return_value="Sign in with Google\nLog in"):
             result = detect_mandatory_google_login_screen()
 
         assert result["required"] is True
         assert result["code"] == "GOOGLE_LOGIN_REQUIRED"
 
-    @pytest.mark.parametrize("bypass", ["Continue as guest", "Skip", "稍后"])
+    @pytest.mark.parametrize("bypass", ["Continue as guest", "Log in as guest", "Login as guest",
+                                        "Sign in as guest", "Play as guest", "Log in\n as   guest", "Skip", "稍后"])
     def test_google_sign_in_with_bypass_remains_adaptable(self, bypass):
         from adb_pusher import detect_mandatory_google_login_screen
 
@@ -241,6 +243,52 @@ class TestMandatoryGoogleLoginDetection:
         assert result["required"] is False
         assert result["code"] == "GOOGLE_LOGIN_HAS_BYPASS"
 
+    def test_disabled_guest_prevents_blacklist(self):
+        from adb_pusher import detect_mandatory_google_login_screen
+        guest = self._node("Log in as guest")
+        guest.update(enabled=False, bounds="")
+        with patch("adb_pusher.collect_device_ui_nodes", return_value=[self._node("Continue with Google"), guest]), \
+             patch("adb_pusher.collect_device_ocr_text") as ocr:
+            result = detect_mandatory_google_login_screen()
+        assert not result["required"]
+        assert result["code"] == "GOOGLE_LOGIN_HAS_BYPASS"
+        ocr.assert_not_called()
+
+    @pytest.mark.parametrize("visual, code", [
+        ("Continue with Google\nLog in as guest", "GOOGLE_LOGIN_HAS_BYPASS"),
+        ("", "GOOGLE_LOGIN_UNVERIFIED"),
+        ("Welcome to the game", "GOOGLE_LOGIN_UNVERIFIED"),
+    ])
+    def test_partial_hierarchy_cannot_blacklist_without_visual_confirmation(self, visual, code):
+        from adb_pusher import detect_mandatory_google_login_screen
+        with patch("adb_pusher.collect_device_ui_nodes", return_value=[self._node("Continue with Google")]), \
+             patch("adb_pusher.collect_device_ocr_text", return_value=visual):
+            result = detect_mandatory_google_login_screen()
+        assert not result["required"]
+        assert result["code"] == code
+
+    @pytest.mark.parametrize("label", ["Log in as guest", "Login as guest", "Play as guest",
+                                      "Log in\nas   guest", "游客登录"])
+    def test_stickerhub_guest_button_is_selected_before_generic_continue(self, label):
+        from adb_pusher import dismiss_safe_first_run_dialog
+        google = self._node("Continue with Google")
+        generic = self._node("Continue")
+        guest = self._node(label)
+        with patch("adb_pusher._tap_ui_node", return_value=True) as tap:
+            result = dismiss_safe_first_run_dialog([google, generic, guest])
+        tap.assert_called_once_with(guest)
+        assert result["dismissed"]
+        assert result["guest_entry"]
+
+    def test_guest_content_description_with_nonempty_text_is_supported(self):
+        from adb_pusher import dismiss_safe_first_run_dialog
+        guest = self._node("Account")
+        guest["content_desc"] = "Log in as guest"
+        with patch("adb_pusher._tap_ui_node", return_value=True) as tap:
+            result = dismiss_safe_first_run_dialog([guest])
+        tap.assert_called_once_with(guest)
+        assert result["guest_entry"]
+
     def test_generic_login_is_not_mistaken_for_google_only_gate(self):
         from adb_pusher import detect_mandatory_google_login_screen
 
@@ -251,6 +299,31 @@ class TestMandatoryGoogleLoginDetection:
             result = detect_mandatory_google_login_screen()
 
         assert result["required"] is False
+
+    def test_changed_foreground_cannot_confirm_mandatory_login(self):
+        from adb_pusher import detect_mandatory_google_login_screen
+        with patch("adb_pusher.collect_device_ui_nodes", return_value=[self._node("Continue with Google")]), \
+             patch("adb_pusher.collect_device_ocr_text", return_value="Continue with Google"), \
+             patch("foreground_state.read_foreground_sample", side_effect=[
+                 {"status": "target_foreground"}, {"status": "other_foreground"}
+             ]):
+            result = detect_mandatory_google_login_screen("com.meta.inno.sticker")
+        assert not result["required"]
+        assert result["code"] == "GOOGLE_LOGIN_UNVERIFIED"
+
+    def test_successful_guest_entry_continues_launch_precheck(self):
+        from adb_pusher import run_app_launch_precheck
+        with patch("adb_pusher.is_package_installed", return_value=True), \
+             patch("adb_pusher._run_adb", return_value=MagicMock(returncode=0, stdout="Events injected: 1", stderr="")), \
+             patch("adb_pusher._is_app_process_running", return_value=True), \
+             patch("adb_pusher._read_crash_logcat", return_value=""), \
+             patch("adb_pusher.dismiss_safe_interrupting_dialog", return_value={"dismissed": True, "guest_entry": True}), \
+             patch("adb_pusher.detect_mandatory_google_login_screen") as gate, \
+             patch("adb_pusher.time.monotonic", side_effect=[0, 0.1, 1.1]):
+            result = run_app_launch_precheck("com.meta.inno.sticker", observation_seconds=1, poll_interval_seconds=0)
+        assert result["ok"]
+        assert result["code"] == "LAUNCH_OK"
+        gate.assert_not_called()
 
     def test_g99_apkcombo_precheck_returns_installable_result(self):
         from adb_pusher import run_apkcombo_only_precheck
@@ -771,7 +844,7 @@ class TestGooglePlayPrecheck:
         assert result["code"] == "UI_READ_FAILED"
         assert "继续自动化" in result["message"]
 
-    def test_apkcombo_exact_search_without_redirect_is_not_found(self):
+    def test_apkcombo_search_without_result_or_redirect_remains_unconfirmed(self):
         from adb_pusher import inspect_apkcombo_package
 
         with patch(
@@ -785,8 +858,8 @@ class TestGooglePlayPrecheck:
                 "com.example.missing", attempts=1, retry_interval_seconds=0
             )
 
-        assert result["code"] == "APKCOMBO_NOT_FOUND"
-        assert result["available"] is False
+        assert result["code"] == "APKCOMBO_CHECK_FAILED"
+        assert result["available"] is None
 
     def test_apkcombo_requires_real_download_variant(self):
         from adb_pusher import inspect_apkcombo_package
@@ -1624,10 +1697,10 @@ class TestAppLaunchPrecheck:
 
         assert detect.call_count == 2
         assert result["ok"] is False
-        assert result["code"] == "GOOGLE_LOGIN_REQUIRED"
+        assert result["code"] == "GOOGLE_LOGIN_REVIEW"
         assert result["summary"] == "sign in with google"
 
-    def test_launch_precheck_keeps_optional_google_login_adaptable(self):
+    def test_launch_precheck_unentered_optional_login_requires_review_without_blacklist(self):
         from adb_pusher import run_app_launch_precheck
 
         command_result = MagicMock(returncode=0, stdout="Events injected: 1", stderr="")
@@ -1655,8 +1728,8 @@ class TestAppLaunchPrecheck:
                 poll_interval_seconds=0,
             )
 
-        assert result["ok"] is True
-        assert result["code"] == "LAUNCH_OK"
+        assert result["ok"] is False
+        assert result["code"] == "LOGIN_ENTRY_REVIEW"
 
     def test_launch_precheck_continues_when_ui_dump_times_out(self):
         from adb_pusher import run_app_launch_precheck
@@ -2461,8 +2534,8 @@ class TestParseAutodetectorFields:
             "09-30 11:48:20 I ZGSDK.AutoDetector: AppLovin:",
             "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: 未找到",
             "09-30 11:48:20 I ZGSDK.AutoDetector: AdMob:",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: [ca-app-pub-1/2]",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-1/3]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: [ca-app-pub-0000000000000001/0000000002]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-0000000000000001/0000000003]",
             "09-30 11:48:20 I ZGSDK.AutoDetector: 额外信息: {AppLovinPreferencesMaxRuntimeEvidence=false}",
         ])
 
@@ -2478,14 +2551,14 @@ class TestParseAutodetectorFields:
             "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: 未找到",
             "09-30 11:48:20 I ZGSDK.AutoDetector: AdMob:",
             "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: 未找到",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-1/3]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-0000000000000001/0000000003]",
             "09-30 11:48:20 I ZGSDK.AutoDetector: 额外信息: {AppLovinPreferencesMaxRuntimeEvidence=false}",
-            "09-30 11:48:21 W Ads     : Empty activity context at preloading: ca-app-pub-1/3",
+            "09-30 11:48:21 W Ads     : Empty activity context at preloading: ca-app-pub-0000000000000001/0000000003",
         ])
 
         assert fields["最终判断"] == "AdMob聚合（运行期广告请求确认）"
         assert fields["激励视频聚合id"] == ""
-        assert fields["插屏聚合id"] == "ca-app-pub-1/3"
+        assert fields["插屏聚合id"] == "ca-app-pub-0000000000000001/0000000003"
 
     def test_keeps_max_when_its_ad_unit_is_present(self):
         from adb_pusher import parse_autodetector_fields
@@ -2493,16 +2566,16 @@ class TestParseAutodetectorFields:
         fields = parse_autodetector_fields([
             "09-30 11:48:20 I ZGSDK.AutoDetector: 最终判断: MAX聚合",
             "09-30 11:48:20 I ZGSDK.AutoDetector: AppLovin:",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [max-inter-123]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [0123456789abcdef]",
             "09-30 11:48:20 I ZGSDK.AutoDetector: AdMob:",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: [ca-app-pub-1/2]",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-1/3]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: [ca-app-pub-0000000000000001/0000000002]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-0000000000000001/0000000003]",
             "09-30 11:48:20 I ZGSDK.AutoDetector: 额外信息: {AppLovinPreferencesMaxRuntimeEvidence=false}",
-            "09-30 11:48:21 W Ads     : Empty activity context at preloading: ca-app-pub-1/3",
+            "09-30 11:48:21 W Ads     : Empty activity context at preloading: ca-app-pub-0000000000000001/0000000003",
         ])
 
         assert fields["最终判断"] == "MAX聚合"
-        assert fields["插屏聚合id"] == "max-inter-123"
+        assert fields["插屏聚合id"] == "0123456789abcdef"
 
     def test_keeps_max_when_its_runtime_lifecycle_is_observed(self):
         from adb_pusher import parse_autodetector_fields
@@ -2512,10 +2585,10 @@ class TestParseAutodetectorFields:
             "09-30 11:48:20 I ZGSDK.AutoDetector: AppLovin:",
             "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: 未找到",
             "09-30 11:48:20 I ZGSDK.AutoDetector: AdMob:",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: [ca-app-pub-1/2]",
-            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-1/3]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   激励视频聚合id: [ca-app-pub-0000000000000001/0000000002]",
+            "09-30 11:48:20 I ZGSDK.AutoDetector:   插屏聚合id: [ca-app-pub-0000000000000001/0000000003]",
             "09-30 11:48:20 I ZGSDK.AutoDetector: 额外信息: {AppLovinPreferencesMaxRuntimeEvidence=false}",
-            "09-30 11:48:21 W Ads     : Empty activity context at preloading: ca-app-pub-1/3",
+            "09-30 11:48:21 W Ads     : Empty activity context at preloading: ca-app-pub-0000000000000001/0000000003",
             '09-30 11:48:22 D ZGSDK.mediationEvent: {"platform":"MAX","status":"load_start"}',
         ])
 
@@ -2625,14 +2698,14 @@ class TestParseAutodetectorFields:
             "09-21 12:00:01 E Host: [AdmobInterstitialAdProvider] preload",
             "09-21 12:00:02 E Host: [AdmobRewardedAdProvider] preload",
             "09-21 12:00:03 E Host: onActivityCreated:com.google.android.gms.ads.AdActivity@1",
-            "09-21 12:00:04 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-1/2",
+            "09-21 12:00:04 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-0000000000000001/0000000002",
         ])
 
         assert fields["激励视频聚合id"] == ""
         assert fields["插屏聚合id"] == ""
-        assert fields["AdMob运行时候选ID"] == ["ca-app-pub-1/2"]
+        assert fields["AdMob运行时候选ID"] == ["ca-app-pub-0000000000000001/0000000002"]
         assert fields["AdMob运行时候选ID详情"] == [{
-            "id": "ca-app-pub-1/2",
+            "id": "ca-app-pub-0000000000000001/0000000002",
             "type": "",
             "confidence": "待验证",
             "reason": "发现运行期广告位 ID，但类型关联证据不足",
@@ -2645,7 +2718,7 @@ class TestParseAutodetectorFields:
             "09-21 12:00:00 I ZGSDK.AutoDetector: 最终判断: admob聚合",
             "09-21 12:00:01 E Host: [AdmobInterstitialAdProvider] preload",
             "09-21 12:00:02 E Host: onActivityCreated:com.google.android.gms.ads.AdActivity@1",
-            "09-21 12:00:03 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-1/2",
+            "09-21 12:00:03 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-0000000000000001/0000000002",
         ])
 
         assert fields["插屏聚合id"] == ""
@@ -2660,7 +2733,7 @@ class TestParseAutodetectorFields:
             "09-21 12:00:00 I ZGSDK.AutoDetector: 归因平台: Adjust",
             "09-21 12:00:01 E Host: [AdmobInterstitialAdProvider] preload",
             "09-21 12:00:02 E Host: onActivityCreated:com.google.android.gms.ads.AdActivity@1",
-            "09-21 12:00:03 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-1/2",
+            "09-21 12:00:03 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-0000000000000001/0000000002",
         ])
 
         assert fields["插屏聚合id"] == ""
@@ -2678,7 +2751,7 @@ class TestParseAutodetectorFields:
             "09-21 12:00:00 I ZGSDK.AutoDetector:   插屏聚合id: [known-id]",
             "09-21 12:00:01 E Host: [AdmobRewardedAdProvider] preload",
             "09-21 12:00:02 E Host: onActivityCreated:com.google.android.gms.ads.AdActivity@1",
-            "09-21 12:00:03 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-1/2",
+            "09-21 12:00:03 E FA: endAdUnitExposure unknown ad unit id: ca-app-pub-0000000000000001/0000000002",
         ])
 
         assert fields["插屏聚合id"] == "known-id"
@@ -2693,15 +2766,15 @@ class TestParseAutodetectorFields:
             "09-21 12:00:00 I ZGSDK.AutoDetector: 最终判断: AppLovin MAX聚合",
             "09-21 12:00:00 I ZGSDK.AutoDetector: 归因平台: Adjust",
             '09-21 12:00:03 I ZGSDK.mediationEvent: {"platform":"MAX",'
-            '"adUnitId":"max-inter-123","adType":"INTERSTITIAL",'
+            '"adUnitId":"0123456789abcdef","adType":"INTERSTITIAL",'
             '"status":"load_success"}',
         ])
 
-        assert fields["插屏聚合id"] == "max-inter-123"
+        assert fields["插屏聚合id"] == "0123456789abcdef"
         assert fields["激励视频聚合id"] == ""
         assert fields["广告ID识别来源"] == "max_runtime_log_explicit"
         assert fields["广告ID识别置信度"] == "高"
-        assert fields["运行时候选广告ID"] == ["max-inter-123"]
+        assert fields["运行时候选广告ID"] == ["0123456789abcdef"]
 
     def test_does_not_scan_appsflyer_case_until_af_key_is_available(self):
         from adb_pusher import parse_autodetector_fields
@@ -2709,7 +2782,7 @@ class TestParseAutodetectorFields:
         fields = parse_autodetector_fields([
             "09-21 12:00:00 I ZGSDK.AutoDetector: 最终判断: MAX聚合",
             "09-21 12:00:00 I ZGSDK.AutoDetector: 归因平台: AppsFlyer",
-            "09-21 12:00:03 I AppLovin MAX adUnitId=max-inter-123 adType=INTERSTITIAL",
+            "09-21 12:00:03 I AppLovin MAX adUnitId=0123456789abcdef adType=INTERSTITIAL",
         ])
 
         assert fields["插屏聚合id"] == ""

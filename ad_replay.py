@@ -8,10 +8,19 @@ configured ad unit and to an ad type that is required for the current task.
 from __future__ import annotations
 
 import re
+import json
+from max_log_events import parse_max_log_event, parse_unity_max_event
+from mediation_events import parse_mediation_event, EVENT_TAG
+from replay_reporting import replay_timing_lines, prior_display_lines
+from ad_unit_validation import normalize_ad_unit_id
+from admob_environment import (AdmobModuleEvidence, diagnose as diagnose_admob_environment,
+                               ISOLATION as ADMOB_ISOLATION_CODE, LOAD_FAILED as ADMOB_MODULE_FAILED_CODE,
+                               ENV_CODES as ADMOB_ENV_CODES)
 import queue
 import subprocess
 import threading
 import time
+from replay_rotation_policy import current_budget, BUDGET_REVIEW, REVIEW_CODES
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Pattern
 
@@ -19,6 +28,7 @@ from adb_pusher import (
     PackageRuntimeMonitor,
     build_open_app_cmd,
     force_stop_app,
+    get_adb_path,
     normalize_optional_parameter,
     parse_autodetector_fields,
     prioritized_ad_unit_ids,
@@ -51,7 +61,7 @@ def split_ad_unit_ids(value: str | Iterable[str] | None) -> tuple[str, ...]:
     result: list[str] = []
     for chunk in chunks:
         for item in re.split(r"[,，\s]+", str(chunk or "")):
-            item = normalize_optional_parameter(item)
+            item = normalize_ad_unit_id(normalize_optional_parameter(item))
             if item and item not in result:
                 result.append(item)
     return tuple(result)
@@ -134,6 +144,15 @@ class AdTypeReplayState:
     request_observed: bool = False
     evidence: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    request_started_at: float | None = None
+    last_load_seconds: float | None = None
+    display_after_request_seconds: float | None = None
+    last_failure_status: str = ''
+    last_failure_reason: str = ''
+    last_failure_code: str = ''
+    last_failure_platform: str = ''
+    last_request_status: str = ''
+    load_timeout_source: str = ''
 
     def as_dict(self) -> dict:
         return {
@@ -144,6 +163,14 @@ class AdTypeReplayState:
             "request_observed": self.request_observed,
             "evidence": list(self.evidence),
             "errors": list(self.errors),
+            "last_load_seconds": self.last_load_seconds,
+            "display_after_request_seconds": self.display_after_request_seconds,
+            "last_failure_status": self.last_failure_status,
+            "last_failure_reason": self.last_failure_reason,
+            "last_failure_code": self.last_failure_code,
+            "last_failure_platform": self.last_failure_platform,
+            "last_request_status": self.last_request_status,
+            "load_timeout_source": self.load_timeout_source,
         }
 
 
@@ -186,7 +213,13 @@ def _extract_ad_unit_id(line: str) -> str:
     for pattern in _AD_UNIT_PATTERNS:
         match = pattern.search(line)
         if match and match.group(1).strip():
-            return match.group(1).strip()
+            value = match.group(1).strip()
+            if pattern is _AD_UNIT_PATTERNS[0]:
+                try:
+                    value = json.loads('"' + value + '"')
+                except ValueError:
+                    return ''
+            return normalize_ad_unit_id(value)
     return ""
 
 
@@ -249,6 +282,7 @@ class AdReplayEvaluator:
         self._active_attempts: set[tuple[str, str, str]] = set()
         self._terminal_failures: set[str] = set()
         self._last_terminal_failure_at: float | None = None
+        self.invocation_failure: dict | None = None
         self.action_success_patterns = tuple(
             re.compile(item, re.I) if isinstance(item, str) else item
             for item in action_success_patterns
@@ -288,6 +322,23 @@ class AdReplayEvaluator:
         """Consume one line and return True once either success route completes."""
         if not line:
             return self.complete
+        structured = parse_mediation_event(line)
+        if EVENT_TAG in line:
+            # Malformed, duplicated or copied event JSON cannot fall back to
+            # substring matching of callback names inside an error message.
+            if structured is None:
+                return self.complete
+            platform = replay_platform_log_token(structured.get('platform'))
+            expected = self.expectation.platform_log_token
+            if platform and expected and platform != expected and {platform, expected} != {'iron', 'level'}:
+                return self.complete
+        max_event = parse_max_log_event(line)
+        if max_event:
+            if self.expectation.platform_log_token not in {'', 'max'}:
+                return self.complete
+            if max_event['status'] == 'load_start':
+                max_event['status'] = 'sdk_request_observed'
+            line = 'ZGSDK.mediationEvent: loadAd extra = ' + json.dumps(max_event)
 
         for pattern in self.action_success_patterns:
             if pattern.search(line):
@@ -299,12 +350,12 @@ class AdReplayEvaluator:
         # They remain useful for errors, but must never create a display success.
         inference_only = "ZGSDK.AutoMediaDetect" in line or "ZGSDK.mDetector" in line
 
-        ad_type = _extract_ad_type(line)
-        ad_unit_id = _extract_ad_unit_id(line)
+        ad_type = (_ad_type_from_token(structured.get('adType', '')) if structured is not None else _extract_ad_type(line))
+        ad_unit_id = (structured.get('adUnitId', '') if structured is not None else _extract_ad_unit_id(line))
         session_match = _SESSION_RE.search(line)
-        session_id = session_match.group(1) if session_match else ""
+        session_id = structured.get('session_id', '') if structured is not None else session_match.group(1) if session_match else ""
         status_match = _STATUS_RE.search(line)
-        status = status_match.group(1).strip().casefold() if status_match else ""
+        status = structured.get('status', '').strip().casefold() if structured is not None else status_match.group(1).strip().casefold() if status_match else ""
 
         if session_id and ad_type and ad_unit_id:
             self._sessions[session_id] = (ad_type, ad_unit_id)
@@ -318,8 +369,31 @@ class AdReplayEvaluator:
             and ad_unit_id in self.expectation.ids_for(ad_type)
         )
         if matches_expected_ad:
+            state = self.states[ad_type]
+            if structured is not None and not inference_only and 'zgsdk.mediationevent' in line.casefold():
+                state.last_request_status = status
+            now = time.monotonic()
+            if status == 'load_start' or (state.request_started_at is None and status == 'sdk_request_observed'):
+                state.request_started_at = now
+            if status in {'load_success', 'load_failed'} and state.request_started_at is not None:
+                state.last_load_seconds = round(now - state.request_started_at, 3)
+            if status in {'load_failed', 'display_failed', 'mediation_call_failed'}:
+                state.last_failure_status = status
+                if structured is not None and not inference_only and 'zgsdk.mediationevent' in line.casefold():
+                    state.last_failure_code = str(structured.get('errorCode', ''))
+                    state.last_failure_platform = replay_platform_log_token(structured.get('platform'))
+                    failure_message = str(structured.get('errorMessage') or '').strip().casefold().rstrip('.')
+                    state.last_failure_reason = ('Internal error.' if state.last_failure_platform == 'admob'
+                        and state.last_failure_code == '0' and failure_message == 'internal error'
+                        else 'No fill.' if state.last_failure_platform == 'admob' and state.last_failure_code == '3' else '')
+            if (structured is not None and status == 'load_failed'
+                    and replay_platform_log_token(structured.get('platform')) == 'admob'
+                    and 'no ads meet ecpm floor' in str(structured.get('errorMessage', '')).casefold()):
+                state.last_failure_reason = '未满足 eCPM 底价'
+            if status == 'load_failed' and 'zgsdk.mediationevent' in line.casefold() and re.search(r'ad\s+load\s+timed?\s*out', line, re.I):
+                state.load_timeout_source = '广告模块加载失败回调；区别于桌面总监听超时'
             if not inference_only and "zgsdk.mediationevent" in line.casefold():
-                if status in {"load_failed", "display_failed"}:
+                if status in {"load_failed", "display_failed", "mediation_call_failed"}:
                     # This is the app-facing result for the ad unit. A single
                     # mediated network's No Fill can still lead to a fill from
                     # another network in the same MAX waterfall.
@@ -331,7 +405,7 @@ class AdReplayEvaluator:
                     self._terminal_failures.discard(ad_type)
             if not inference_only and (
                 status in {
-                    "load_start", "load_success", "load_failed",
+                    "load_start", "load_success", "load_failed", "mediation_call_failed",
                     "display_start", "display_failed", "display_success",
                 }
                 or self._REQUEST_RE.search(line)
@@ -348,7 +422,7 @@ class AdReplayEvaluator:
                 }
                 self._active_attempts.add(attempt)
             elif status in {
-                "load_failed", "display_failed", "display_success", "clicked"
+                "load_failed", "display_failed", "mediation_call_failed", "display_success", "clicked"
             }:
                 self._active_attempts = {
                     item for item in self._active_attempts
@@ -358,6 +432,96 @@ class AdReplayEvaluator:
                     )
                 }
 
+        # Code 625 alone is not enough: require the target LevelPlay load
+        # callback and its explicit initialization-state message. Reinitializing
+        # a host SDK from here could race with the application's own lifecycle.
+        if (matches_expected_ad and not inference_only and structured is not None
+                and status == 'load_failed'
+                and structured.get('adUnitId') == ad_unit_id
+                and _ad_type_from_token(str(structured.get('adType', ''))) == ad_type
+                and replay_platform_log_token(structured.get('platform')) == 'level'
+                and str(structured.get('errorCode')) == '625'
+                and re.fullmatch(
+                    r'Load\s+must\s+be\s+called\s+after\s+init\s+success\s+callback[.!]?',
+                    str(structured.get('errorMessage') or '').strip(), re.I)):
+            error = str(structured['errorMessage'])
+            self.states[ad_type].last_failure_reason = 'LevelPlay 初始化尚未成功'
+            self.states[ad_type].errors.append('LevelPlay 初始化异常（625）：' + error)
+            self.invocation_failure = {
+                'ok': False, 'code': 'SDK_INITIALIZATION_NOT_READY',
+                'message': 'LevelPlay 广告参数已提取，但初始化尚未成功（625）；'
+                           '已停止无效回放重试，待确认初始化状态后复检',
+                'summary': error, 'crashed': False, 'error_code': 625,
+                'ad_type': ad_type, 'ad_unit_id': ad_unit_id,
+                'platform': str(structured.get('platform') or ''),
+            }
+            return self.complete
+
+        if matches_expected_ad and not inference_only and status == "mediation_call_failed":
+            # Only a target-unit authoritative event proves invocation failed.
+            # Free-standing class-loader warnings may still precede a real ad.
+            if structured is not None:
+                event = structured or {}
+                if (isinstance(event, dict)
+                        and event.get("status") == "mediation_call_failed"
+                        and event.get("adUnitId") == ad_unit_id
+                        and _ad_type_from_token(str(event.get("adType", ""))) == ad_type):
+                    error = str(event.get("errorMessage") or "广告回放调用失败")
+                    message = "广告回放调用失败：" + error[:1000]
+                    if message not in self.states[ad_type].errors:
+                        self.states[ad_type].errors.append(message)
+                    linkage = re.search(
+                        r"\b(?:VerifyError|NoSuchMethodError|NoClassDefFoundError|"
+                        r"ClassNotFoundException|IncompatibleClassChangeError|"
+                        r"AbstractMethodError|IllegalAccessError|NoSuchFieldError)\b", error
+                    )
+                    platform = replay_platform_log_token(str(event.get("platform") or ""))
+                    gma_backend_failure = bool(
+                        platform == 'admob' and linkage
+                        and linkage[0] in {'NoClassDefFoundError', 'ClassNotFoundException'}
+                        and error.startswith('No compatible AdMob SDK backend is available:')
+                        and re.search(r'No compatible (?:interstitial|rewarded) GMA API and AdActivity in host', error))
+                    # Host SDK linkage messages name the missing Google API,
+                    # not necessarily our injection classes. Require the exact
+                    # format-specific invocation prefix and load signature.
+                    gma_format = {
+                        INTERSTITIAL: ('interstitial', 'InterstitialAd'),
+                        REWARDED: ('rewarded', 'RewardedAd'),
+                    }.get(ad_type)
+                    gma_load_failure = bool(
+                        platform == 'admob' and linkage
+                        and linkage[0] == 'NoSuchMethodError' and gma_format
+                        and error.startswith(f'AdMob {gma_format[0]} load invocation failed:')
+                        and re.search(
+                            r'No static method load\(Landroid/content/Context;'
+                            r'Ljava/lang/String;Lcom/google/android/gms/ads/AdRequest;'
+                            + rf'Lcom/google/android/gms/ads/{gma_format[0]}/{gma_format[1]}LoadCallback;'
+                            + rf'\)V in class Lcom/google/android/gms/ads/{gma_format[0]}/{gma_format[1]};',
+                            error,
+                        )
+                    )
+                    if (linkage and ("com.zygote." in error or gma_backend_failure or gma_load_failure)
+                            and platform
+                            and (not self.expectation.platform_log_token
+                                 or platform == self.expectation.platform_log_token)):
+                        self.invocation_failure = {
+                            "ok": False,
+                            "code": "APP_RUNTIME_INJECTION_FAILED",
+                            "message": (
+                                "AdMob 广告参数已提取，但 load() 调用与目标 SDK 不兼容"
+                                "（NoSuchMethodError），已停止无效重试，需排查 SDK／注入模块后复检"
+                                if gma_load_failure else
+                                "回放模块与目标 SDK 不兼容（" + linkage[0] + "），需修复注入模块后复检"
+                            ),
+                            "summary": error[:2000],
+                            "crashed": False,
+                            "ad_type": ad_type,
+                            "ad_unit_id": ad_unit_id,
+                            "platform": str(event.get("platform") or ""),
+                        }
+            # Error text can quote callback names; it is never a display.
+            return self.complete
+
         for pattern, message in self._ERROR_RULES:
             if matches_expected_ad and pattern.search(line):
                 if message not in self.states[ad_type].errors:
@@ -366,13 +530,16 @@ class AdReplayEvaluator:
         if inference_only or not matches_expected_ad:
             return self.complete
 
-        is_display = any(marker.lower() in line.lower() for marker in self._DISPLAY_MARKERS)
+        is_display = (status == 'display_success' if structured is not None
+                      else any(marker.lower() in line.lower() for marker in self._DISPLAY_MARKERS))
         if ad_type == REWARDED:
-            is_display = is_display or any(
+            is_display = is_display or (status == 'rewarded' if structured is not None else any(
                 marker.lower() in line.lower() for marker in self._REWARD_CONFIRM_MARKERS
-            )
+            ))
         if is_display:
             state = self.states[ad_type]
+            if state.request_started_at is not None and state.display_after_request_seconds is None:
+                state.display_after_request_seconds = round(time.monotonic() - state.request_started_at, 3)
             state.displayed = True
             evidence = _short_evidence(line)
             if evidence not in state.evidence:
@@ -408,7 +575,7 @@ class AdReplayEvaluator:
         else:
             code = "REPLAY_PENDING"
             message = "正在等待广告展示"
-        return {
+        result = {
             "ok": self.complete,
             "code": code,
             "message": message,
@@ -418,6 +585,15 @@ class AdReplayEvaluator:
             "action_success": self.action_success,
             "action_evidence": self.action_evidence,
         }
+        if self.invocation_failure and not self.complete:
+            result.update(
+                ok=False, code=self.invocation_failure["code"],
+                message=self.invocation_failure["message"],
+                runtime=dict(self.invocation_failure),
+            )
+        for kind in (INTERSTITIAL, REWARDED):
+            result[kind]['request_in_flight'] = any(attempt[1] == kind for attempt in self._active_attempts)
+        return result
 
 
 def is_replay_diagnostic_line(
@@ -514,8 +690,8 @@ def accept_single_format_replay(result: dict) -> dict:
     Apply this business rule only after a normal replay observation has ended.
     Transport failures, app exits and operator cancellation remain failures.
     """
-    if result.get("ok") or result.get("code") not in {
-        "REPLAY_TIMEOUT", "REPLAY_NOT_TRIGGERED", "REPLAY_ID_CANDIDATES_EXHAUSTED"
+    if result.get('platform_confirmation_pending') or result.get("ok") or result.get("code") not in {
+        "REPLAY_TIMEOUT", "REPLAY_NOT_TRIGGERED", "REPLAY_ID_CANDIDATES_EXHAUSTED", *REVIEW_CODES
     }:
         return result
     states = {
@@ -540,6 +716,8 @@ def accept_single_format_replay(result: dict) -> dict:
             "未观察到请求" if state.get("request_observed") is False
             else "未确认展示"
         )
+        if state.get('last_failure_reason'):
+            outcome = '加载失败（' + str(state['last_failure_reason']) + '），未确认展示'
         details.append(f"{names[ad_type]}{outcome}")
     return dict(
         result,
@@ -560,7 +738,7 @@ def build_replay_failure_comment(package_name: str, result: dict) -> str:
     code = result.get("code")
     untriggered = code == "REPLAY_NOT_TRIGGERED"
     unverified = code in {
-        "REPLAY_UNVERIFIED", "REPLAY_TIMEOUT", "REPLAY_ID_CANDIDATES_EXHAUSTED"
+        "REPLAY_UNVERIFIED", "REPLAY_TIMEOUT", "REPLAY_ID_CANDIDATES_EXHAUSTED", *REVIEW_CODES
     }
     lines = [
         "【APK Tool 自动化适配：REPLAY_NOT_TRIGGERED】"
@@ -574,21 +752,28 @@ def build_replay_failure_comment(package_name: str, result: dict) -> str:
             if unverified else "广告回放监听超时，自动化适配失败，需要测试人员确认"
         ),
         f"包名：{package_name}",
-        f"监听时间：{result.get('elapsed_seconds', 0)} 秒",
     ]
+    lines.extend(replay_timing_lines(result) + prior_display_lines(result))
     runtime = result.get("runtime") or {}
+    if code in REVIEW_CODES:
+        lines[1] = result.get('message') or '本次回放预算已用尽，保留参数及候选待验证'
+    if result.get("code") in {"APP_RUNTIME_INJECTION_FAILED", "INJECTION_NETWORK_REVIEW", "SDK_INITIALIZATION_NOT_READY", *ADMOB_ENV_CODES}:
+        lines[0] = "【APK Tool 自动化适配：REPLAY_ENVIRONMENT_REVIEW】"
     if result.get("code") in {
         "APP_CRASHED",
         "APP_EXITED_DURING_AUTOMATION",
         "APP_LAUNCH_NOT_CONFIRMED",
         "APP_RUNTIME_INJECTION_FAILED",
+        "INJECTION_NETWORK_REVIEW",
+        "SDK_INITIALIZATION_NOT_READY",
+        *ADMOB_ENV_CODES,
     }:
         lines[1] = result.get("message") or "应用在广告回放过程中异常退出"
         summary = str(runtime.get("summary") or "").strip()
         if summary:
             label = (
                 "关键运行时日志："
-                if result.get("code") == "APP_RUNTIME_INJECTION_FAILED"
+                if result.get("code") in {"APP_RUNTIME_INJECTION_FAILED", "INJECTION_NETWORK_REVIEW", "SDK_INITIALIZATION_NOT_READY", *ADMOB_ENV_CODES}
                 else "关键崩溃日志："
             )
             lines.extend([label, summary])
@@ -602,8 +787,19 @@ def build_replay_failure_comment(package_name: str, result: dict) -> str:
             lines.append(f"{label}：未观察到目标广告请求，待触发验证")
         else:
             lines.append(f"{label}：未检测到真实展示")
+            if state.get('last_failure_code') is not None and state.get('last_failure_platform'):
+                reason = state.get('last_failure_reason') or state.get('last_failure_status') or '原因未提供'
+                lines.append(f"最近一次失败：{state['last_failure_platform']} code={state['last_failure_code']}，{reason}")
+            if state.get('errors'):
+                lines.append('监听期间累计错误：')
             for error in state.get("errors") or []:
                 lines.append(f"- {error}")
+        if state.get('last_load_seconds') is not None:
+            lines.append(f"{label}最近一次加载耗时：{state['last_load_seconds']} 秒")
+        if state.get('display_after_request_seconds') is not None:
+            lines.append(f"{label}请求至展示耗时：{state['display_after_request_seconds']} 秒")
+        if state.get('load_timeout_source'):
+            lines.append(f"{label}超时来源：{state['load_timeout_source']}")
     if runtime.get("injection_warning"):
         summary = str(runtime.get("summary") or "").strip()
         if summary:
@@ -636,6 +832,13 @@ def run_ad_replay_check(
         raise ValueError("请输入应用 UID")
 
     evaluator = AdReplayEvaluator(expectation, action_success_patterns)
+    if stop_event is not None and stop_event.is_set():
+        return dict(evaluator.result(), ok=False, code='REPLAY_CANCELLED', message='用户已停止广告回放')
+    shared_budget = current_budget()
+    if shared_budget is not None and shared_budget.remaining < MIN_REPLAY_TIMEOUT_SECONDS:
+        result = evaluator.result(timed_out=True)
+        return dict(result, ok=False, code=BUDGET_REVIEW, message='本次回放剩余预算不足，保留参数待验证', replay_not_started=True)
+    module_evidence = AdmobModuleEvidence()
     runtime_monitor = PackageRuntimeMonitor(
         package_name,
         auto_recover_anr=True,
@@ -756,6 +959,8 @@ def run_ad_replay_check(
             monitor_deadline = timeout_seconds
             if evaluator.has_in_flight_attempt:
                 monitor_deadline += REPLAY_IN_FLIGHT_GRACE_SECONDS
+            if shared_budget is not None:
+                monitor_deadline = min(monitor_deadline, elapsed + shared_budget.remaining)
             wait = min(
                 REPLAY_LOG_QUEUE_POLL_SECONDS,
                 max(0.0, monitor_deadline - elapsed),
@@ -776,6 +981,8 @@ def run_ad_replay_check(
                     reader_finished = True
                     continue
                 clean = line.rstrip()
+                if expectation.platform_log_token == 'admob':
+                    module_evidence.feed(clean)
                 observe_runtime_line = getattr(runtime_monitor, "observe_log_line", None)
                 if callable(observe_runtime_line):
                     try:
@@ -799,7 +1006,8 @@ def run_ad_replay_check(
                             runtime=runtime_failure,
                         )
                         return result
-                if "ZGSDK.AutoDetector" in clean:
+                if ("ZGSDK.AutoDetector" in clean or parse_unity_max_event(clean)
+                        or ('ZGSDK.mediationEvent' in clean and any(p in clean for p in ('LEVEL_PLAY', 'MAX')))):
                     autodetector_lines.append(clean)
                     if len(autodetector_lines) > 1000:
                         autodetector_lines = autodetector_lines[-1000:]
@@ -813,6 +1021,26 @@ def run_ad_replay_check(
                     if aggregation_change_detector is None:
                         return completed
                     deferred_success = completed
+                if evaluator.invocation_failure and not evaluator.complete:
+                    result = evaluator.result(elapsed_seconds=time.monotonic() - started)
+                    if on_progress:
+                        on_progress(result["message"])
+                    return result
+                if expectation.platform_log_token == 'admob' and not evaluator.complete:
+                    candidate = module_evidence.candidate(clean, expectation)
+                    if candidate:
+                        environment = diagnose_admob_environment(get_adb_path(), package_name, uid, candidate)
+                        result = evaluator.result(elapsed_seconds=time.monotonic() - started)
+                        message = ('AdMob 动态广告模块受当前进程隔离影响，参数保留，环境待复检'
+                                   if environment.get('confirmed') else
+                                   'AdMob 动态广告模块加载失败，参数保留，环境待复检')
+                        result.update(ok=False,
+                            code=ADMOB_ISOLATION_CODE if environment.get('confirmed') else ADMOB_MODULE_FAILED_CODE,
+                            message=message, admob_environment=environment,
+                            runtime={'summary': '目标广告位错误0与同进程 Google 动态模块路径/上下文失败对应；未据此判定无广告'})
+                        if on_progress:
+                            on_progress(message)
+                        return result
 
             if aggregation_snapshot_dirty and aggregation_change_detector is not None:
                 detected_fields = parse_autodetector_fields(autodetector_lines)
@@ -837,6 +1065,20 @@ def run_ad_replay_check(
                     return result
 
             elapsed = time.monotonic() - started
+            if reader_finished and proc.poll() is not None:
+                result = evaluator.result(elapsed_seconds=elapsed)
+                return dict(result, ok=False, code='LOGCAT_ENDED', message='Logcat 监听进程已提前结束')
+            if shared_budget is not None and shared_budget.remaining <= 0:
+                if deferred_success is not None:
+                    # A platform-change watcher still needs its own grace;
+                    # do not promote its deferred evidence at the budget limit.
+                    result = evaluator.result(timed_out=True, elapsed_seconds=elapsed)
+                    result.update(ok=False, code=BUDGET_REVIEW, message='本次回放总预算已用尽，平台确认尚未完成，待验证')
+                    result['platform_confirmation_pending'] = True
+                    return result
+                result = evaluator.result(timed_out=True, elapsed_seconds=elapsed)
+                result.update(ok=False, code=BUDGET_REVIEW, message='本次回放总预算6分钟已用尽，保留参数及剩余候选待验证')
+                return result
             if (
                 on_progress
                 and elapsed - last_progress_at >= REPLAY_PROGRESS_HEARTBEAT_SECONDS
@@ -903,14 +1145,6 @@ def run_ad_replay_check(
                         "injection_warning": True,
                     }
                     result["message"] += "；期间存在注入兼容警告，但已继续监听至超时"
-                return result
-            if reader_finished and proc.poll() is not None:
-                result = evaluator.result(elapsed_seconds=elapsed)
-                result.update(
-                    ok=False,
-                    code="LOGCAT_ENDED",
-                    message="Logcat 监听进程已提前结束",
-                )
                 return result
         result = evaluator.result(elapsed_seconds=time.monotonic() - started)
         result.update(ok=False, code="REPLAY_CANCELLED", message="广告回放监听已停止")

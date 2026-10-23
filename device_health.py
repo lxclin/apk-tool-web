@@ -47,6 +47,28 @@ def _parse_devices(output: str) -> list[tuple[str, str]]:
     return devices
 
 
+def internet_permission_state(output: str, package: str) -> str:
+    """Trust only the exact package's requested-permissions section."""
+    match = re.search(r'(?m)^[ \t]*Package \[' + re.escape(package) + r'\].*:\s*$', output)
+    if not match:
+        return 'unknown'
+    block = re.split(r'(?m)^[ \t]*Package \[', output[match.end():], maxsplit=1)[0]
+    if re.search(r'(?m)^\s*sharedUser(?:Id)?=', block):
+        return 'unknown'
+    section = re.search(r'(?m)^([ \t]*)requested permissions:[ \t]*\n', block)
+    if not section:
+        return 'unknown'
+    lines = []
+    ended = False
+    for line in block[section.end():].splitlines():
+        if line.strip() and len(line)-len(line.lstrip()) <= len(section[1]):
+            ended = True
+            break
+        if line.strip():
+            lines.append(line.strip())
+    return 'granted' if 'android.permission.INTERNET' in lines else 'missing' if ended else 'unknown'
+
+
 def _parse_free_data_mb(output: str) -> int | None:
     for line in reversed(str(output or "").splitlines()):
         columns = line.split()
@@ -190,6 +212,15 @@ def run_device_health_check(
                     "已安装" if is_installed else f"未安装: {package_name}",
                 )
             )
+            if is_installed:
+                try:
+                    permissions = run_adb('shell', 'dumpsys', 'package', package_name, timeout=2)
+                    state = internet_permission_state(permissions.stdout, package_name) if permissions.returncode == 0 else 'unknown'
+                except (OSError, subprocess.TimeoutExpired):
+                    state = 'unknown'
+                checks.append(HealthCheck('注入联网条件', 'error' if state == 'missing' else 'ok' if state == 'granted' else 'warning',
+                    '目标应用未声明 INTERNET，停止注入以避免网络请求线程崩溃' if state == 'missing'
+                    else '已声明 INTERNET' if state == 'granted' else '联网条件未核实，保留运行时检查'))
         except (OSError, subprocess.TimeoutExpired):
             checks.append(HealthCheck("目标应用", "error", "Package Manager 无响应"))
 

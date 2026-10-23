@@ -6,6 +6,18 @@ business rules.
 """
 
 from __future__ import annotations
+import re
+
+
+def google_login_screen(text: str) -> bool:
+    visible = re.sub(r"\s+", " ", str(text or "")).casefold()
+    explicit = any(phrase in visible for phrase in (
+        "sign in with google", "continue with google", "log in with google", "login with google",
+        "使用 google 登录", "使用google登录", "通过 google 登录", "通过google登录",
+    ))
+    # Some layouts put the provider and login heading in separate controls.
+    return explicit or bool(re.search(r"(?<![a-z0-9_])google(?![a-z0-9_])", visible)
+                            and any(label in visible for label in ("log in", "login", "sign in", "登录")))
 
 
 BACKEND_TERMINAL_PRECHECK_CODES = frozenset(
@@ -13,7 +25,6 @@ BACKEND_TERMINAL_PRECHECK_CODES = frozenset(
         "IAP_ONLY",
         "JAPANESE_PACKAGE",
         "ALL_NETWORK_NO_PACKAGE",
-        "GOOGLE_LOGIN_REQUIRED",
     }
 )
 INSTALLABLE_PRECHECK_CODES = frozenset(
@@ -22,6 +33,40 @@ INSTALLABLE_PRECHECK_CODES = frozenset(
 DEFERRED_INSTALL_CODES = frozenset(
     {"DOWNLOAD_LIMIT_REACHED", "DOWNLOAD_DEFERRED", "DOWNLOAD_PAUSED", "DOWNLOAD_STARTED"}
 )
+
+
+def resolve_download_outcome(result: dict, *, play_unavailable=False) -> dict:
+    """Only local unavailability plus all enabled fallback stores missing is terminal."""
+    install = result.get('install_result') or {}
+    unavailable = play_unavailable or result.get('play_download_unavailable') is True
+    if not unavailable or install.get('ok') or install.get('code') != 'THIRD_PARTY_NOT_FOUND':
+        return result
+    checked = install.get('providers_checked') or ['aptoide', 'apkpure', 'apkcombo']
+    labels = {'aptoide': 'Aptoide', 'apkpure': 'APKPure', 'apkcombo': 'APKCombo'}
+    scope = '、'.join(labels.get(p, p) for p in checked)
+    disabled = install.get('providers_disabled') or {}
+    excluded = ('；未检查渠道：' + '、'.join(labels.get(p, p) for p in disabled)
+                + '（自动兜底暂时停用）') if disabled else ''
+    return {**result, 'code':'ALL_NETWORK_NO_PACKAGE', 'title':'全网无包',
+            'detail':f'本机无法下载，当前可用渠道 {scope} 均确认无包{excluded}；全网无包，暂不适配',
+            'continue_adaptation':False, 'play_download_unavailable':True}
+
+
+def normalize_login_review_result(result: dict) -> dict:
+    """Treat legacy Google-login detections as manual review, never a blacklist."""
+    launch = result.get("launch_result") or {}
+    if result.get("code") not in {"GOOGLE_LOGIN_REQUIRED", "GOOGLE_LOGIN_REVIEW"} and launch.get("code") not in {
+        "GOOGLE_LOGIN_REQUIRED", "GOOGLE_LOGIN_REVIEW"
+    }:
+        return result
+    normalized = {**result, "code": "GOOGLE_LOGIN_REVIEW",
+                  "title": "Google 登录待人工确认", "continue_adaptation": False,
+                  "detail": "检测到 Google 登录页，请人工确认游客、跳过或其他免登录入口后再继续适配。"}
+    normalized.pop("backend_blacklist", None)
+    if launch:
+        normalized["launch_result"] = {**launch, "ok": False, "code": "GOOGLE_LOGIN_REVIEW",
+                                      "message": normalized["detail"]}
+    return normalized
 
 
 def is_blacklisted_task(task, status="") -> bool:
@@ -37,6 +82,10 @@ def is_blacklisted_task(task, status="") -> bool:
 
 
 def needs_precheck_backend_submission(result: dict) -> bool:
+    if (result.get("launch_result") or {}).get("code") in {
+        "GOOGLE_LOGIN_REQUIRED", "GOOGLE_LOGIN_REVIEW", "LOGIN_ENTRY_REVIEW"
+    }:
+        return False
     return str(result.get("code") or "") in BACKEND_TERMINAL_PRECHECK_CODES
 
 
@@ -48,6 +97,7 @@ def should_install_after_precheck(result: dict) -> bool:
 
 def precheck_comment_result(result: dict) -> dict:
     """Convert nested install/launch output into a stable terminal result."""
+    result = normalize_login_review_result(result)
     launch_result = result.get("launch_result") or {}
     if launch_result and not launch_result.get("ok"):
         summary = str(launch_result.get("summary") or "").strip()
@@ -59,7 +109,8 @@ def precheck_comment_result(result: dict) -> dict:
         if rule_id:
             detail += f"（{rule_id}）"
         if summary:
-            detail += "\n崩溃摘要：\n" + summary[-1800:]
+            label = "登录检查说明" if launch_result.get("code") in {"LOGIN_ENTRY_REVIEW", "GOOGLE_LOGIN_REVIEW"} else "崩溃摘要"
+            detail += f"\n{label}：\n" + summary[-1800:]
         return {
             "code": launch_result.get("code", "LAUNCH_FAILED"),
             "package_name": result.get("package_name", ""),
@@ -74,6 +125,8 @@ def precheck_comment_result(result: dict) -> dict:
             ).strip(),
         }
 
+    if result.get('code') == 'ALL_NETWORK_NO_PACKAGE':
+        return result
     install_result = result.get("install_result") or {}
     if (
         install_result
@@ -97,11 +150,14 @@ def precheck_comment_result(result: dict) -> dict:
 
 def precheck_task_status(result: dict) -> str:
     """Return the canonical Chinese status shown by every front end."""
+    result = normalize_login_review_result(result)
     code = str(result.get("code") or "")
     backend = result.get("backend_blacklist") or {}
     if code == "ALL_NETWORK_NO_PACKAGE" and backend:
         return "全网无包(后台)" if backend.get("ok") else "全网无包提交失败"
-    if code in {"IAP_ONLY", "JAPANESE_PACKAGE", "GOOGLE_LOGIN_REQUIRED"} and backend:
+    if code == 'ALL_NETWORK_NO_PACKAGE':
+        return '全网无包'
+    if code in {"IAP_ONLY", "JAPANESE_PACKAGE"} and backend:
         return "已加黑(后台)" if backend.get("ok") else "加黑提交失败"
 
     launch_result = result.get("launch_result") or {}
@@ -109,12 +165,15 @@ def precheck_task_status(result: dict) -> str:
         status = {
             "LAUNCH_OK": "启动正常",
             "APP_CRASHED": "包体闪退",
+            "INJECTION_NETWORK_REVIEW": "注入网络异常待复检",
             # A process can exit cleanly after a Play/PAIRIP licence Activity
             # or a first-run hand-off.  With no Java/native crash evidence this
             # is reviewable by the longer automation pipeline, not a terminal
             # package failure.
             "APP_EXITED": "启动待复检",
             "LAUNCH_FAILED": "启动失败",
+            "LOGIN_ENTRY_REVIEW": "登录入口待复检",
+            "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
         }.get(launch_result.get("code"), "启动异常")
         return status
 
@@ -142,7 +201,8 @@ def precheck_task_status(result: dict) -> str:
         "APKPURE_AVAILABLE": "APKPure待确认", "APKPURE_CHECK_FAILED": "APKPure待确认",
         "THIRD_PARTY_DOWNLOAD": "第三方下载待确认", "THIRD_PARTY_CHECK_FAILED": "第三方下载待确认",
         "JAPANESE_PACKAGE": "已加黑", "NO_ADS_OR_IAP": "待处理",
-        "GOOGLE_LOGIN_REQUIRED": "已加黑",
+        "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
+        "LOGIN_ENTRY_REVIEW": "登录入口待复检",
         "DEVICE_UNSUPPORTED": "设备不支持", "COUNTRY_UNSUPPORTED": "地区不支持",
         "UNKNOWN": "待人工", "NO_DEVICE": "未执行",
     }.get(code, "失败")

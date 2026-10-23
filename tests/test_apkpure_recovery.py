@@ -104,8 +104,10 @@ def test_adaptation_handoff_excludes_other_tasks_and_failed_downloads():
     app._automation_checkpoint_store = Mock()
     app._automation_checkpoint_store.load.return_value = None
     tasks = [SimpleNamespace(gid=str(i), package_name=f"com.example.game{i}") for i in range(3)]
-    app._automation_eligible_precheck_tasks = Mock(return_value=list(enumerate(tasks)))
+    app._precheck_tasks = dict(enumerate(tasks))
+    app._precheck_task_is_blacklisted = Mock(return_value=False)
     app.precheck_task_tree = Mock()
+    app.precheck_task_tree.get_children.return_value = tuple(range(3))
     statuses = ["启动正常", "启动正常", "安装失败"]
     app.precheck_task_tree.item.side_effect = lambda item, _: (item, "pkg", "url", statuses[item])
     app.automation_replay_timeout_var = Mock()
@@ -269,7 +271,7 @@ def test_download_policy_order_and_single_provider_modes(mode, aptoide_ok, pure_
             return {"ok": ok, "message": provider + " result"}
         return run
     result = download_and_install_third_party(
-        "com.example.game", mode=mode,
+        "com.example.game", mode=mode, disabled_fallback_providers={},
         aptoide_installer=installer("aptoide", aptoide_ok),
         apkcombo_installer=installer("apkcombo", combo_ok),
         apkpure_installer=installer("apkpure", pure_ok),
