@@ -1,13 +1,22 @@
 """Conservative MAX preferences candidates, independent of injected SDK code."""
+import base64
 import json
 import re
+import struct
 import subprocess
+import tempfile
 import time
+import zipfile
+from pathlib import Path
 import xml.etree.ElementTree as ET
+
+from apk_read_session import read_apk_file_info
 
 FORMATS = {'INTER':'插屏聚合id', 'INTERSTITIAL':'插屏聚合id', 'INTERSTITIAL_AD':'插屏聚合id',
            'REWARDED':'激励视频聚合id', 'REWARD':'激励视频聚合id', 'REWARDED_INTERSTITIAL':'激励视频聚合id'}
 UNIT = re.compile(r'[a-fA-F0-9]{16}')
+_KEY_CACHE = {}
+_KEY_CHARS = re.compile(rb'[A-Za-z0-9_\-]{86}')
 
 
 def _explicit_max(fields):
@@ -108,6 +117,148 @@ def apply_max_preferences(fields, files, package):
         fields['_max_prefs_pending_validation'] = True
         fields['广告ID识别来源'] = 'max_preferences'
         fields['广告ID识别置信度'] = '中'
+    return fields
+
+
+def _dex_string_table(data):
+    if len(data) < 0x40:
+        raise ValueError('DEX 头不完整')
+    count, offset = struct.unpack_from('<II', data, 0x38)
+    if not 0 < count <= 5000000 or not 0 < offset < len(data):
+        raise ValueError('DEX 字符串表异常')
+    out = []
+    for i in range(count):
+        pos = offset + 4 * i
+        if pos + 4 > len(data):
+            raise ValueError('DEX 字符串表越界')
+        doff = struct.unpack_from('<I', data, pos)[0]
+        if not 0 < doff < len(data):
+            raise ValueError('DEX 字符串偏移越界')
+        j, shift, length = doff, 0, 0
+        while True:
+            if j >= len(data) or shift > 28:
+                raise ValueError('DEX 字符串长度编码异常')
+            b = data[j]; j += 1
+            length |= (b & 0x7f) << shift
+            if not b & 0x80:
+                break
+            shift += 7
+        end = data.find(b'\x00', j)
+        if end < 0:
+            raise ValueError('DEX 字符串未终止')
+        out.append(data[j:end])
+    return out
+
+
+def _applovin_key_like(raw):
+    """AppLovin SDK Key 指纹：86 字符 base64url、解码恰 64 字节、无结构化长游程。"""
+    if len(raw) != 86 or not _KEY_CHARS.fullmatch(raw):
+        return False
+    if not (re.search(rb'[a-z]', raw) and re.search(rb'[0-9]', raw)):
+        return False
+    if re.search(rb'[a-z]{10,}', raw) or re.search(rb'[A-Z]{10,}', raw) or re.search(rb'[0-9]{6,}', raw):
+        return False
+    if raw.count(b'_') > 4:
+        return False
+    try:
+        return len(base64.urlsafe_b64decode(raw + b'==')) == 64
+    except (ValueError, TypeError):
+        return False
+
+
+def extract_applovin_key_from_apk(apk_path):
+    """唯一命中才返回 key；缺失、多个候选或 dex 异常一律 fail closed。"""
+    with zipfile.ZipFile(apk_path) as apk:
+        candidates, dexes = set(), 0
+        for info in apk.infolist():
+            if not re.fullmatch(r'classes\d*\.dex', info.filename):
+                continue
+            if info.file_size > 32 * 1024 * 1024:
+                raise ValueError('DEX 超过大小限制')
+            data = apk.read(info)
+            if b'AppLovin' not in data:
+                continue
+            dexes += 1
+            for raw in _dex_string_table(data):
+                if _applovin_key_like(raw):
+                    candidates.add(raw.decode('ascii'))
+        if not dexes:
+            raise ValueError('APK 内没有引用 AppLovin 的 dex')
+        if not candidates:
+            raise ValueError('APK 内没有 SDK Key 候选（如 Unity IL2CPP 字面量不在 dex）')
+        if len(candidates) > 1:
+            raise ValueError('SDK Key 候选不唯一')
+        return candidates.pop()
+
+
+def _existing_applovin_key(fields):
+    for name in ('AppLovin SDK Key', 'AppLovin SDK key', 'applovin_sdk_key'):
+        value = str(fields.get(name) or '').strip()
+        if value:
+            return value
+    for sdk in fields.get('SDK列表') or []:
+        if not isinstance(sdk, dict):
+            continue
+        name = str(sdk.get('名称') or '').strip().casefold().replace(' ', '')
+        value = str(sdk.get('key') or '').strip()
+        if name in {'applovin', 'applovinmax', 'max'} and value and value != '未找到':
+            return value
+    return ''
+
+
+def supplement_applovin_sdk_key_static(fields, adb, uid, *, runner=subprocess.run):
+    """MAX+Adjust 闸门缺 key 时的只读兑底：从已安装 base.apk dex 提取唯一 key 常量。"""
+    verdict = str(fields.get('最终判断') or '').strip()
+    if (not str(uid or '').isdigit() or not _explicit_max(fields)
+            or any(word in verdict for word in ('推断', '候选', '待验证', '待确认'))
+            or fields.get('_runtime_code') or fields.get('_aggregation_evidence_conflict')
+            or fields.get('_max_non_max_evidence') or _existing_applovin_key(fields)):
+        return fields
+    deadline = time.monotonic() + 45
+    def run(args, limit=3):
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise ValueError('MAX SDK Key 静态兜底超时')
+        r = runner([adb, *args], capture_output=True, text=True, timeout=min(limit, budget))
+        if r.returncode:
+            raise ValueError('MAX SDK Key 静态兜底命令失败')
+        return r.stdout
+    try:
+        rows = re.findall(r'^package:([\w]+(?:\.[\w]+)+)(?: uid:(\d+))?[ \t]*$', run(['shell','pm','list','packages','--uid',str(uid)]), re.M)
+        packages = [p for p, u in rows if not u or u == str(uid)]
+        if len(packages) != 1:
+            raise ValueError('UID 未唯一对应包名')
+        package = packages[0]
+        paths = re.findall(r'^package:(/[^\r\n]+/base\.apk)[ \t]*$', run(['shell','pm','path','--user',str(int(uid)//100000),package]), re.M)
+        if len(paths) != 1:
+            raise ValueError('安装路径不唯一')
+        path = paths[0]
+        size, _ = read_apk_file_info(run, path, with_identity=False)
+        if not 0 < size <= 256 * 1024 * 1024:
+            raise ValueError('APK 大小超过限制')
+        serial = run(['get-serialno']).strip()
+        cache_key = (adb, serial, uid, package, path, size)
+        cached = _KEY_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < 60:
+            key = cached[1]
+        else:
+            with tempfile.TemporaryDirectory(prefix='applovin-key-probe-') as tmp:
+                local = Path(tmp) / 'base.apk'
+                run(['pull', path, str(local)], limit=25)
+                if local.stat().st_size != size:
+                    raise ValueError('APK 复制大小不一致')
+                key = extract_applovin_key_from_apk(str(local))
+            if len(_KEY_CACHE) >= 8:
+                _KEY_CACHE.clear()
+            _KEY_CACHE[cache_key] = (time.monotonic(), key)
+        fields['AppLovin SDK Key'] = key
+        fields['_applovin_key_static_read'] = '已从安装包 dex 提取唯一 SDK Key 常量（86字符 base64url 解码 64 字节）'
+        fields.setdefault('广告ID来源详情', {})['AppLovin SDK Key'] = {
+            'platform': 'max', 'package': package, 'path': path,
+            'source': 'classes*.dex 字符串表唯一 base64url(64B) 常量',
+            'confidence': '静态候选，需回放验证'}
+    except (ValueError, TypeError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError):
+        fields['_applovin_key_static_read'] = 'MAX SDK Key 静态兜底未完成（无唯一候选、不可读或超时）'
     return fields
 
 

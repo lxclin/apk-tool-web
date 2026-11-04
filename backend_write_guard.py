@@ -74,6 +74,34 @@ class BackendWriteJournal:
         data.update(verified=True, after={k: record.get(k) for k in FIELDS})
         self.write(path, data)
 
+    def mark_cache_pending(self, path, *, intent, context=None):
+        data = json.loads(Path(path).read_text())
+        data.update(cache_pending=True, cache_intent=intent)
+        if context is not None:
+            data['cache_context'] = context
+        self.write(Path(path), data)
+
+    def pending_cache(self, endpoint, package, *, intent=None):
+        # A later transaction supersedes an earlier pending operation. Never
+        # revive an old terminal decision after a newer successful adaptation.
+        paths = sorted(self.folder(endpoint, package).glob('*.json'), reverse=True)
+        if not paths:
+            return None
+        path = paths[0]
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError('后台恢复记录格式无效')
+        if (data.get('endpoint') != endpoint or data.get('package_name') != package
+                or data.get('cache_pending') is not True
+                or intent is not None and data.get('cache_intent') != intent):
+            return None
+        return path, data
+
+    def complete_cache(self, path):
+        data = json.loads(Path(path).read_text())
+        data['cache_pending'] = False
+        self.write(Path(path), data)
+
 
 def merge_backend_payload(before, proposed, owned_note='', *, terminal_note=None):
     """Never infer note ownership from wording; stop rather than erase old IDs."""

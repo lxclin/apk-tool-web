@@ -7,7 +7,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from foreground_state import read_foreground_sample
+from foreground_state import read_foreground_sample, command_text
 from workflow_engine import google_login_screen
 
 NOTE = '网络异常，暂不适配'
@@ -67,9 +67,10 @@ def probe_network_dialog(adb, package, evidence_dir, *, runner=subprocess.run, s
             except (ValueError, OSError, subprocess.SubprocessError):
                 pass
             nodes = []
-            if b'<?xml' in xml:
+            xml = command_text(xml)
+            if '<?xml' in xml:
                 try:
-                    body = xml[xml.index(b'<?xml'):xml.index(b'</hierarchy>')+len(b'</hierarchy>')]
+                    body = xml[xml.index('<?xml'):xml.index('</hierarchy>')+len('</hierarchy>')]
                     nodes = [{'package':n.get('package'), 'text':n.get('text'), 'content_desc':n.get('content-desc')} for n in ET.fromstring(body).iter('node')]
                 except Exception:
                     nodes = []
@@ -84,9 +85,9 @@ def probe_network_dialog(adb, package, evidence_dir, *, runner=subprocess.run, s
                 if not engine:
                     return {'confirmed':False, 'status':'ocr_unavailable'}
                 png = run([adb, 'exec-out', 'screencap', '-p'], 2)
-                langs = run([engine, '--list-langs'], 1).decode('utf-8', errors='replace')
+                langs = command_text(run([engine, '--list-langs'], 1))
                 language = 'eng+chi_sim' if 'chi_sim' in langs.splitlines() else 'eng'
-                text = run([engine, 'stdin', 'stdout', '-l', language, '--psm', '6'], 3, png).decode('utf-8', errors='replace')
+                text = command_text(run([engine, 'stdin', 'stdout', '-l', language, '--psm', '6'], 3, png))
                 match = network_dialog_match(text)
                 source = 'OCR'
             if not focused():

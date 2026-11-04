@@ -1,5 +1,6 @@
 """Parse saved detector fields for an explicitly selected retry stage."""
 import re
+from af_key_validation import sanitize_detector_key
 from automation_adaptation import build_aggregation_assessment, validate_backend_fields
 
 STAGES = {'页面预检与下载': 'precheck', '重新检测并适配': 'detect',
@@ -24,7 +25,7 @@ def fields_from_notes(notes):
             fields[label] = value
         elif label.endswith(' SDK Key'):
             fields['SDK列表'].append({'名称': label[:-8], 'key': value})
-    return fields
+    return sanitize_detector_key(fields)
 
 
 def validated_retry_fields(task):

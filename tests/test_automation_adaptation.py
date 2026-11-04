@@ -52,7 +52,7 @@ FIELDS = {
     "插屏聚合id": "inter-1",
     "激励视频聚合id": "reward-1",
     "归因平台": "AppsFlyer",
-    "af_key": "af-key",
+    "af_key": "af-key-123",
     "SDK列表": [{"名称": "AppLovin", "key": "sdk-key"}],
 }
 
@@ -176,6 +176,7 @@ def test_formats_fields_like_manual_copy():
         ),
         "自动提交策略:允许自动提交",
         "初始Activity:com.demo.MainActivity",
+        "af_key校验:仅格式通过，来源未独立核实",
         "AppLovin SDK Key:sdk-key",
         "应用类型:Unity",
         "激励视频聚合id:reward-1",
@@ -1480,7 +1481,7 @@ def test_builds_api_payload_with_same_mapping_as_manual_url():
         "aggr_jilishipin_id": "reward-1",
         "ps": None,
         "block_ps": None,
-        "af_key": "af-key",
+        "af_key": "af-key-123",
         "manual_applovin_sdk_key": "sdk-key",
         "activity_main_page": "com.demo.MainActivity",
         "activity_guide_page": None,
@@ -1597,11 +1598,6 @@ def test_inferred_replay_failure_clears_all_backend_fields_and_keeps_note():
     [
         ("IAP_ONLY", "com.iap.game", "应用内购，无广告，加黑"),
         ("JAPANESE_PACKAGE", "com.jp.game", "日本包体，加黑"),
-        (
-            "ALL_NETWORK_NO_PACKAGE",
-            "com.no.package.game",
-            "全网无包，暂不适配",
-        ),
     ],
 )
 def test_precheck_blacklist_preserves_record_submits_reason_and_clears_cache(

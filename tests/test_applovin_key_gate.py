@@ -64,7 +64,7 @@ def test_adjust_other_platforms_do_not_require_applovin_key(platform):
 
 
 def test_appsflyer_rule_is_unchanged():
-    fields = dict(FIELDS, 归因平台="AppsFlyer", af_key="af-key")
+    fields = dict(FIELDS, 归因平台="AppsFlyer", af_key="af-key-123")
     assert detection_field_issue(fields) is None
     fields["af_key"] = ""
     assert detection_field_issue(fields)[0] == "AF_KEY_EMPTY"

@@ -24,12 +24,16 @@ BACKEND_TERMINAL_PRECHECK_CODES = frozenset(
     {
         "IAP_ONLY",
         "JAPANESE_PACKAGE",
-        "ALL_NETWORK_NO_PACKAGE",
     }
 )
 INSTALLABLE_PRECHECK_CODES = frozenset(
     {"HAS_ADS", "NO_ADS_OR_IAP", "APKCOMBO_AVAILABLE", "APKPURE_AVAILABLE", "THIRD_PARTY_DOWNLOAD"}
 )
+BACKGROUND_DOWNLOAD_STATUSES = frozenset({
+    "准备下载", "下载中", "后台下载中", "补下载中", "待补下载", "下载已暂停",
+})
+
+
 DEFERRED_INSTALL_CODES = frozenset(
     {"DOWNLOAD_LIMIT_REACHED", "DOWNLOAD_DEFERRED", "DOWNLOAD_PAUSED", "DOWNLOAD_STARTED"}
 )
@@ -153,8 +157,6 @@ def precheck_task_status(result: dict) -> str:
     result = normalize_login_review_result(result)
     code = str(result.get("code") or "")
     backend = result.get("backend_blacklist") or {}
-    if code == "ALL_NETWORK_NO_PACKAGE" and backend:
-        return "全网无包(后台)" if backend.get("ok") else "全网无包提交失败"
     if code == 'ALL_NETWORK_NO_PACKAGE':
         return '全网无包'
     if code in {"IAP_ONLY", "JAPANESE_PACKAGE"} and backend:
@@ -172,6 +174,7 @@ def precheck_task_status(result: dict) -> str:
             # package failure.
             "APP_EXITED": "启动待复检",
             "LAUNCH_FAILED": "启动失败",
+            "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
             "LOGIN_ENTRY_REVIEW": "登录入口待复检",
             "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
         }.get(launch_result.get("code"), "启动异常")

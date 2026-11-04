@@ -2,23 +2,110 @@
 import re
 import subprocess
 import time
+from permission_recovery import CONTROLLERS
 
 REVIEW_CODE = 'APP_FOREGROUND_NOT_CONFIRMED'
 REVIEW_STATUS = '自动化检测异常'
 COMPONENT = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)/([A-Za-z0-9_.$]+)')
 
 
+def command_text(value):
+    """Normalize textual command output without decoding text twice."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode('utf-8', errors='replace')
+    if value is None:
+        return ''
+    raise ValueError('command output is not text or bytes')
+
+
+FOCUS_STEAL_STATUSES = {'other_foreground', 'focus_changed'}
+
+
+def needs_foreground_recovery(check, *, controllers=CONTROLLERS):
+    """A live target that lost focus to a third-party app can be reopened.
+
+    A missing process stays a launch problem, and a permission dialog cannot be
+    dismissed by reopening the app, so neither case is recoverable here.
+    """
+    if not isinstance(check, dict) or check.get('confirmed'):
+        return False
+    if check.get('status') not in FOCUS_STEAL_STATUSES:
+        return False
+    samples = [sample for sample in (check.get('samples') or []) if isinstance(sample, dict)]
+    if len(samples) < 2:
+        return False
+    if not all(sample.get('process_state') == 'running' and sample.get('pids') for sample in samples):
+        return False
+    return all(str(sample.get('package') or '') not in controllers for sample in samples)
+
+
+def permission_dialog_blocking(check, *, controllers=CONTROLLERS):
+    """True when the only page in front is the system permission prompt.
+
+    Only the notification prompt is ever dismissed by the caller; storage or
+    camera prompts change app behaviour and are left to a human.
+    """
+    if not isinstance(check, dict) or check.get('confirmed'):
+        return False
+    if check.get('status') not in {'other_foreground', 'target_not_focused'}:
+        return False
+    samples = [sample for sample in (check.get('samples') or []) if isinstance(sample, dict)]
+    return len(samples) >= 2 and all(
+        str(sample.get('package') or '') in controllers for sample in samples)
+
+
+def restore_foreground(check, *, open_target, probe, attempts=2, on_attempt=None, stop_event=None):
+    """Reopen the live target a bounded number of times; never tap foreign UI."""
+    attempt = 0
+    while attempt < attempts and needs_foreground_recovery(check):
+        if stop_event is not None and stop_event.is_set():
+            return check
+        attempt += 1
+        try:
+            open_target()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if on_attempt:
+                on_attempt(attempt, 'failed', check, exc)
+            return check
+        check = probe()
+        if not isinstance(check, dict):
+            return {'confirmed': False, 'status': 'focus_unavailable', 'samples': []}
+        if on_attempt:
+            status = ('cancelled' if check.get('status') == 'cancelled' else
+                      'recovered' if check.get('confirmed') else 'retry')
+            on_attempt(attempt, status, check, None)
+        if check.get('confirmed') or check.get('status') == 'cancelled':
+            break
+    return check
+
+
+def foreground_occupier(check):
+    """Name the app that took the foreground, for bounded reporting."""
+    for sample in reversed((check or {}).get('samples') or []):
+        package = str((sample or {}).get('package') or '')
+        if package:
+            return package[:120]
+    return ''
+
+
 class EarlyForegroundGuard:
-    """One stalled-start check, plus one check after a bounded reopen."""
+    """Bounded checks while evidence is absent, including after initial focus."""
     def __init__(self):
         self.next_check = 15.0
         self.reopened = False
         self.finished = False
+        self.check_count = 0
+        self.reopen_attempts = 0
+        self.permission_recovery_attempted = False
 
     def due(self, elapsed, *, has_evidence):
         return not self.finished and not has_evidence and elapsed >= self.next_check
 
     def observe(self, check, elapsed):
+        self.check_count += 1
+        self.next_check = elapsed + 15.0
         samples = check.get('samples') or []
         stable_other = (
             check.get('status') == 'other_foreground' and len(samples) == 2
@@ -27,12 +114,22 @@ class EarlyForegroundGuard:
             and samples[0].get('package') == samples[1].get('package')
         )
         if not stable_other:
-            self.finished = True
+            if check.get('confirmed') and check.get('status') == 'target_foreground':
+                self.reopened = False
+            # Focus can be lost later (e.g. a delayed first-run dialog).
+            # Unknown samples never prove a blocker, nor stop future checks.
+            self.finished = self.check_count >= 5
             return 'continue'
-        if self.reopened:
+        if samples[0].get('package') in CONTROLLERS:
+            # The caller already attempted its safe first-run dialog handler.
+            # Reopening cannot authorize a permission or dismiss its choice.
+            self.finished = True
+            return 'review'
+        if self.reopened or self.reopen_attempts >= 2:
             self.finished = True
             return 'review'
         self.reopened = True
+        self.reopen_attempts += 1
         self.next_check = elapsed + 8.0
         return 'reopen'
 
@@ -45,7 +142,7 @@ def read_foreground_sample(run, package):
     )
     for source, args, markers in sources:
         try:
-            raw = run(args).decode('utf-8', errors='replace')
+            raw = command_text(run(args))
         except (OSError, ValueError, subprocess.SubprocessError):
             continue
         # Prefer the top-resumed marker if both are present (multi-window).
@@ -84,7 +181,7 @@ def probe_foreground_state(adb, package, *, runner=subprocess.run, sleep=time.sl
             return {'confirmed': False, 'status': 'cancelled', 'samples': samples}
         sample = read_foreground_sample(run, package)
         try:
-            pids = run(['shell', 'pidof', package]).decode().split()
+            pids = command_text(run(['shell', 'pidof', package])).split()
             sample['pids'] = [int(pid) for pid in pids if pid.isdigit()][:16]
             sample['process_state'] = 'running' if sample['pids'] else 'not_observed'
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
@@ -126,6 +223,14 @@ def foreground_review_message(check):
     }
     reason = labels.get(check.get('status'), '未取得有效的当前页面检查结果')
     samples = check.get('samples') or check.get('focus_samples') or []
+    if (check.get('launch_diagnosis') and samples
+            and all(sample.get('package') == 'com.android.vending' for sample in samples)):
+        reason = '启动检查时显示Google Play页面，尚未确认目标应用持续运行；未取得明确崩溃证据'
+    if (check.get('status') in {'other_foreground', 'target_not_focused'} and samples
+            and all(sample.get('package') in CONTROLLERS for sample in samples)):
+        reason = '系统权限弹窗占用前台，目标应用尚未进入检测页面'
+        if check.get('permission_recovery'):
+            reason += '；已进行一次有界复核，未确认恢复，不能据此判定闪退'
     details = []
     for sample in samples:
         actual = sample.get('package', '未知')

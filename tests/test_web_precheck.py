@@ -236,7 +236,7 @@ def test_run_web_precheck_never_installs_japanese_blacklist(monkeypatch):
     assert install_calls == []
 
 
-def test_run_web_precheck_submits_all_network_no_package_without_install(monkeypatch):
+def test_run_web_precheck_keeps_all_network_no_package_asana_only_without_install(monkeypatch):
     monkeypatch.setattr(
         web_precheck,
         "run_google_play_precheck",
@@ -273,8 +273,8 @@ def test_run_web_precheck_submits_all_network_no_package_without_install(monkeyp
     )
 
     assert result["code"] == "ALL_NETWORK_NO_PACKAGE"
-    assert result["backend_blacklist"]["ok"] is True
-    assert backend_calls[0][0]["package_name"] == "com.no.package.game"
+    assert "backend_blacklist" not in result
+    assert backend_calls == []
     assert install_calls == []
 
 

@@ -129,4 +129,4 @@ def test_batch_routes_confirmed_absence_and_keeps_network_failure_reviewable():
             app._automation_comment_review.assert_not_called()
         else:
             assert app._automation_comment_review.call_args.args[0]==expected
-        assert app._submit_precheck_blacklist.call_count==(1 if expected=='ALL_NETWORK_NO_PACKAGE' else 0)
+        app._submit_precheck_blacklist.assert_not_called()

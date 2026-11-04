@@ -99,7 +99,10 @@ def test_pathescape_archived_late_report_recovers():
     after = parse_autodetector_fields(lines)
     reader = Mock(side_effect=[before] * 8 + [after])
     result = run(reader)
-    assert result['ok']
+    # Log-only final reads preserve the late report, but a detector Key label
+    # must not regain submit permission without independent source evidence.
+    assert not result['ok'] and result['code'] == 'AF_KEY_EMPTY'
+    assert result['fields']['_af_key_status'] == 'candidate'
     assert result['fields']['插屏聚合id'] == '094ea31ef0511830'
     assert result['fields']['激励视频聚合id'] == '63cbdf4b1e7908b6'
     assert result['fields']['_late_detection_recovered']

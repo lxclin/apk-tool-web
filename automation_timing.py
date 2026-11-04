@@ -5,8 +5,8 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-DETECTION_REVIEW_CODES = frozenset({'DETECTION_STAGE_TIMEOUT', 'DETECTION_LOG_INCOMPLETE', 'GOOGLE_LOGIN_REVIEW',
-                                  'INJECTION_NETWORK_REVIEW', 'APP_LAUNCH_ENTRY_REVIEW'})
+DETECTION_REVIEW_CODES = frozenset({'DETECTION_STAGE_TIMEOUT', 'DETECTION_LOG_INCOMPLETE', 'DETECTION_SUPPLEMENT_FAILED', 'DETECTION_SDK_ENVIRONMENT_REVIEW', 'GOOGLE_LOGIN_REVIEW',
+                                  'INJECTION_NETWORK_REVIEW', 'APP_LAUNCH_ENTRY_REVIEW', 'DETECTION_RETRY_CHANGED'})
 _operation_budget = ContextVar('apk_tool_operation_budget', default=None)
 
 

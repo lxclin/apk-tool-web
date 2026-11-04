@@ -8,16 +8,11 @@ import xml.etree.ElementTree as ET
 from admob_assets import APP_ID, UNIT_ID
 
 EMPTY = {'', '未检测到主要聚合平台', '未检测到聚合平台', '未发现主要聚合平台', '未识别出聚合类型'}
+PB_NAME = 'files/datastore/google_mobile_ads_app_settings.pb'
 
 
-def parse_admob_preferences(raw, expected_app_id=''):
-    if len(raw) > 1024 * 1024:
-        raise ValueError('AdMob 配置超过大小限制')
-    root = ET.fromstring(raw)
-    nodes = [n for n in root if n.tag == 'string' and n.get('name') == 'app_settings_json']
-    if root.tag != 'map' or len(nodes) != 1:
-        raise ValueError('AdMob 配置节点缺失或重复')
-    body = json.loads(nodes[0].text or '')
+def _units_from_settings(body, expected_app_id, gate):
+    """gate='networks'（admob.xml）用 mediation_config.ad_networks；gate='adapter'（pb）只认非空 adapter_settings。"""
     if not isinstance(body, dict):
         raise ValueError('AdMob 配置不是对象')
     app_id = body.get('app_id', '')
@@ -33,10 +28,14 @@ def parse_admob_preferences(raw, expected_app_id=''):
         if not isinstance(row, dict):
             continue
         # The marker belongs to EACH unit; never infer it from App ID/classes.
-        strategy = row.get('mediation_config')
-        if row.get('is_mediation') is not True or not isinstance(strategy, dict):
+        if row.get('is_mediation') is not True:
             continue
-        networks = strategy.get('ad_networks')
+        if gate == 'adapter':
+            # pb 存在不代表 AdMob 是聚合层：只有每个广告位自带非空 adapter_settings 才算。
+            networks = row.get('adapter_settings')
+        else:
+            strategy = row.get('mediation_config')
+            networks = strategy.get('ad_networks') if isinstance(strategy, dict) else None
         if not isinstance(networks, list) or not any(isinstance(n, dict) and n for n in networks):
             continue
         unit = row.get('ad_unit_id', '')
@@ -55,6 +54,76 @@ def parse_admob_preferences(raw, expected_app_id=''):
     return {'app_id': app_id, 'ad_units': result}
 
 
+def parse_admob_preferences(raw, expected_app_id=''):
+    if len(raw) > 1024 * 1024:
+        raise ValueError('AdMob 配置超过大小限制')
+    root = ET.fromstring(raw)
+    nodes = [n for n in root if n.tag == 'string' and n.get('name') == 'app_settings_json']
+    if root.tag != 'map' or len(nodes) != 1:
+        raise ValueError('AdMob 配置节点缺失或重复')
+    return _units_from_settings(json.loads(nodes[0].text or ''), expected_app_id, 'networks')
+
+
+def _pb_app_settings(raw):
+    """Minimal protobuf wire scan; returns (field-1 bytes, last varint of fields 2/3)."""
+    value, scalars, i, end = None, {}, 0, len(raw)
+    while i < end:
+        tag = shift = 0
+        while True:
+            if i >= end or shift > 63:
+                raise ValueError('pb 线格式截断')
+            b = raw[i]; i += 1
+            tag |= (b & 0x7f) << shift
+            if not b & 0x80:
+                break
+            shift += 7
+        fno, wt = tag >> 3, tag & 7
+        if wt == 0:
+            v = shift = 0
+            while True:
+                if i >= end or shift > 63:
+                    raise ValueError('pb 线格式截断')
+                b = raw[i]; i += 1
+                v |= (b & 0x7f) << shift
+                if not b & 0x80:
+                    break
+                shift += 7
+            if fno in (2, 3):
+                scalars[fno] = v
+        elif wt == 2:
+            ln = shift = 0
+            while True:
+                if i >= end or shift > 63:
+                    raise ValueError('pb 线格式截断')
+                b = raw[i]; i += 1
+                ln |= (b & 0x7f) << shift
+                if not b & 0x80:
+                    break
+                shift += 7
+            if ln > end - i:
+                raise ValueError('pb 长度越界')
+            if fno == 1:
+                value = raw[i:i + ln]
+            i += ln
+        elif wt in (1, 5):
+            i += 8 if wt == 1 else 4
+        else:
+            raise ValueError('pb 线格式不支持')
+    if value is None:
+        raise ValueError('pb 缺少 app settings 字段')
+    return value, scalars
+
+
+def parse_admob_pb(raw, expected_app_id=''):
+    if len(raw) > 1024 * 1024:
+        raise ValueError('pb 超过大小限制')
+    value, scalars = _pb_app_settings(raw)
+    parsed = _units_from_settings(json.loads(value.decode('utf-8')), expected_app_id, 'adapter')
+    parsed['cache_ttl_sec'] = scalars.get(3)
+    parsed['fetched_at_ms'] = scalars.get(2)
+    return parsed
+
+
 def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
     verdict = str(fields.get('最终判断') or '').strip()
     if (not str(uid or '').isdigit() or fields.get('_runtime_code')
@@ -62,11 +131,11 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
             or (verdict not in EMPTY and 'admob' not in verdict.casefold())):
         return fields
     started = time.monotonic()
-    def run(args):
+    def run(args, binary=False):
         budget = 8 - (time.monotonic() - started)
         if budget <= 0:
             raise ValueError('AdMob 配置补查超时')
-        r = runner([adb, *args], capture_output=True, text=True, timeout=min(2, budget))
+        r = runner([adb, *args], capture_output=True, text=not binary, timeout=min(2, budget))
         if r.returncode:
             raise ValueError('AdMob 配置不可读')
         return r.stdout
@@ -76,8 +145,11 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
         if len(packages) != 1:
             raise ValueError('UID 未唯一对应包名')
         package = packages[0]
-        path = f'/data/user/{int(uid)//100000}/{package}/shared_prefs/admob.xml'
-        parsed = None
+        base = f'/data/user/{int(uid)//100000}/{package}'
+        path = f'{base}/shared_prefs/admob.xml'
+        pb_path = f'{base}/{PB_NAME}'
+        expected = fields.get('_admob_config_app_id', '')
+        parsed = source = None
         for args in (
             ['exec-out', 'run-as', package, 'head', '-c', '1048577', path],
             ['exec-out', 'su', '0', 'head', '-c', '1048577', path],
@@ -87,18 +159,32 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
             except (ValueError, OSError, subprocess.SubprocessError):
                 continue
             # A readable but invalid config must fail closed, not switch copies.
-            parsed = parse_admob_preferences(raw, fields.get('_admob_config_app_id', ''))
+            parsed, source = parse_admob_preferences(raw, expected), 'admob.xml'
             break
+        if parsed is None:
+            # admob.xml 两个权限副本都读不到时才兜底 GMA datastore pb；
+            # pb 要 MobileAds.initialize() 成功拉取后才存在，缺失属正常缺口不另报错。
+            for args in (
+                ['exec-out', 'run-as', package, 'head', '-c', '1048577', pb_path],
+                ['exec-out', 'su', '0', 'head', '-c', '1048577', pb_path],
+            ):
+                try:
+                    raw = run(args, binary=True)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    continue
+                parsed, source = parse_admob_pb(raw, expected), 'pb'
+                break
         if parsed is None:
             raise ValueError('配置不可读')
         ids = parsed['ad_units']
+        marker_note = '聚合策略非空' if source == 'admob.xml' else 'adapter_settings 非空'
         if not any(ids.values()):
-            fields['_admob_prefs_read'] = '未找到带聚合标记和非空策略的插屏/激励配置'
+            fields['_admob_prefs_read'] = f'未找到带聚合标记和{marker_note}的插屏/激励配置'
             return fields
         fields['_admob_prefs_candidate'] = True
         fields['_admob_prefs_app_id'] = parsed['app_id']
         fields['_admob_prefs_ad_units'] = ids
-        fields['_admob_prefs_read'] = '目标包广告位 is_mediation=true，且聚合策略非空'
+        fields['_admob_prefs_read'] = f'目标包广告位 is_mediation=true，且{marker_note}'
         top_hint = any(fields.get(k) for k in ('_topon_config_candidate', '_topon_init_call_detected', '_topon_sdk_candidate', '_tradplus_config_candidate'))
         if verdict in EMPTY and top_hint:
             fields['_admob_prefs_pending_validation'] = True
@@ -108,11 +194,18 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
         for field, values in ids.items():
             if values and not fields.get(field):
                 fields[field] = ', '.join(values)
-                fields.setdefault('广告ID来源详情', {})[field] = {
+                detail = {
                     'platform': 'admob', 'package': package, 'path': path,
                     'source': 'app_settings_json.ad_unit_id_settings: is_mediation + mediation_config.ad_networks + format',
                     'confidence': '配置候选，需确认当前生效策略并回放验证',
                 }
+                if source == 'pb':
+                    detail['path'] = pb_path
+                    detail['source'] = 'google_mobile_ads_app_settings.pb: is_mediation + adapter_settings + format'
+                    for key in ('cache_ttl_sec', 'fetched_at_ms'):
+                        if parsed.get(key) is not None:
+                            detail[key] = parsed[key]
+                fields.setdefault('广告ID来源详情', {})[field] = detail
                 applied = True
         if verdict in EMPTY:
             fields.setdefault('_raw_aggregation_verdict', verdict)

@@ -8,7 +8,9 @@ backend URL without changing the established manual workflow.
 from __future__ import annotations
 
 from review_notes import format_manual_review_note
+from af_key_validation import usable_af_key, submission_error as af_submission_error, key_assessment
 from foreground_state import foreground_review_message
+from detection_history import preserve_detection_history, evidence_lines as detection_history_lines, review_message as detection_history_message
 
 import json
 import html
@@ -83,7 +85,6 @@ BACKEND_READBACK_MAX_PAGES = 100
 PRECHECK_BLACKLIST_REASONS = {
     "IAP_ONLY": "应用内购，无广告，加黑",
     "JAPANESE_PACKAGE": "日本包体，加黑",
-    "ALL_NETWORK_NO_PACKAGE": "全网无包，暂不适配",
 }
 
 
@@ -152,6 +153,8 @@ def apply_aggregation_type_fallback(
             fields.pop("_aggregation_type_inferred", None)
         if verdict != INFERRED_MAX_VERDICT:
             fields.pop("_max_aggregation_type_inferred", None)
+        return normalize_detected_ad_unit_ids(fields)
+    if fields.get('_firebase_config_pending_validation') or fields.get('_host_admob_pending_validation'):
         return normalize_detected_ad_unit_ids(fields)
     rewarded = normalize_optional_parameter(fields.get("激励视频聚合id")).casefold()
     interstitial = normalize_optional_parameter(fields.get("插屏聚合id")).casefold()
@@ -235,17 +238,7 @@ def has_aggregation_type(fields: dict[str, Any] | None) -> bool:
 
 def get_af_key(fields: dict[str, Any] | None) -> str:
     """Return the normalized AppsFlyer key from either supported field shape."""
-    fields = fields or {}
-    direct = normalize_optional_parameter(fields.get("af_key"))
-    if direct:
-        return direct
-    for sdk in fields.get("SDK列表", []) or []:
-        name = str(sdk.get("名称") or "").strip().casefold()
-        if name in {"appsflyer", "apps flyer"}:
-            key = normalize_optional_parameter(sdk.get("key"))
-            if key:
-                return key
-    return ""
+    return usable_af_key(fields or {})
 
 
 def _strong_max_mixed_attribution_without_af_key(
@@ -367,6 +360,7 @@ def format_detection_review_evidence(fields: dict[str, Any] | None) -> str:
     if requires_af_key(snapshot) and not get_af_key(snapshot):
         missing.append("af_key")
     lines = ["复核缺失项：" + ("、".join(missing) if missing else "无；请核对证据冲突")]
+    lines.extend(detection_history_lines(snapshot))
     if snapshot.get("_aggregation_evidence_conflict"):
         lines.append("聚合证据冲突：" + str(snapshot["_aggregation_evidence_conflict"]))
     if snapshot.get('_network_blocking_dialog'):
@@ -380,6 +374,14 @@ def format_detection_review_evidence(fields: dict[str, Any] | None) -> str:
         lines.append(f"广告 ID 来源：目标包 {label}；需回放验证")
     if snapshot.get("_admob_assets_read"):
         lines.append("AdMob 包内配置补查：" + str(snapshot["_admob_assets_read"]))
+    if snapshot.get('_firebase_config_pending_validation'):
+        for platform, rows in (snapshot.get('_firebase_ad_config') or {}).get('groups', {}).items():
+            for kind, label in (('interstitial', '插屏'), ('rewarded', '激励')):
+                ids = [r['id'] for r in rows if r['type'] == kind]
+                if ids:
+                    lines.append(f'Firebase {platform} {label}配置候选（未验证）：'+', '.join(ids))
+    if snapshot.get('_host_admob_callbacks'):
+        lines.append('应用广告回调线索：已关联同轮同进程加载开始/成功，不代表主聚合或真实展示确认')
     if snapshot.get("_admob_prefs_read"):
         lines.append("AdMob 广告位聚合配置补查：" + str(snapshot["_admob_prefs_read"]))
     if snapshot.get("_max_prefs_read"):
@@ -393,7 +395,7 @@ def format_detection_review_evidence(fields: dict[str, Any] | None) -> str:
     if snapshot.get("_topon_init_call_detected"):
         lines.append("聚合初始化线索：检测到 ThinkUp/TopOn 初始化调用，参数待验证；不代表初始化成功")
     if snapshot.get("_topon_sdk_candidate"):
-        lines.append("SDK集成线索：目标APK含新版 TopOn com.secmtp.sdk 组件；不代表主要平台已确认")
+        lines.append("SDK集成线索：目标APK含 TopOn/ThinkUp Provider 与 SDK 组件；不代表主要平台已确认")
     if snapshot.get("_tradplus_config_candidate"):
         lines.append("TradPlus配置线索：目标APK组件与 tradplus_sdk.xml 状态记录匹配，广告位及主要平台待验证")
     if snapshot.get("_apk_mediation_probe"):
@@ -437,8 +439,9 @@ def non_game_empty_backend_note(fields: dict[str, Any] | None) -> str:
         "_symbolic_ad_ids_rejected", "_aggregation_evidence_conflict",
         "_topon_init_call_detected", "_topon_config_candidate",
         "_topon_sdk_candidate", "_tradplus_config_candidate", "_admob_prefs_candidate", "_network_blocking_dialog",
-        "_tradplus_explicit_pending_validation", "_max_prefs_pending_validation",
-        "_invalid_ad_ids_rejected", "_foreground_review_required", "_detection_environment_review",
+        "_tradplus_explicit_pending_validation", "_tradplus_apk_incomplete", "_tradplus_config_incomplete", "_max_prefs_pending_validation",
+        "_invalid_ad_ids_rejected", "_foreground_review_required", "_detection_environment_review", "_sdk_detection_evidence",
+        "_firebase_config_pending_validation", "_host_admob_callbacks",
     )):
         return ""
     download_note = empty_aggregation_download_note(fields)
@@ -561,7 +564,7 @@ def format_google_play_install_count_cn(value: Any) -> str:
 def is_suspected_white_package(fields: dict[str, Any] | None) -> bool:
     """Low installs are only a white-package clue when mediation evidence is absent."""
     fields = fields or {}
-    if fields.get('_runtime_code') or fields.get('_detection_environment_review') or fields.get('_network_blocking_dialog'):
+    if fields.get('_runtime_code') or fields.get('_detection_environment_review') or fields.get('_network_blocking_dialog') or fields.get('_sdk_detection_evidence'):
         return False
     try:
         installs = int(fields.get("_google_play_installs"))
@@ -594,9 +597,51 @@ def has_completed_empty_detection(fields: dict[str, Any] | None) -> bool:
         and not fields.get('_detection_environment_review')
         and not fields.get('_foreground_review_required')
         and not fields.get('_network_blocking_dialog')
+        and not fields.get('_sdk_detection_evidence')
         and not fields.get('_symbolic_ad_ids_rejected')
         and not has_aggregation_type(fields)
         and not has_partial_aggregation_evidence(fields, include_sdk_keys=False))
+
+
+def has_completed_detection_outcome(fields: dict[str, Any] | None) -> bool:
+    """Accept a complete usable result from a slow read, never a partial guess."""
+    fields = fields or {}
+    if has_completed_empty_detection(fields):
+        return True
+    return bool(fields.get('ok', True)
+        and fields.get('_autodetector_report_complete')
+        and not fields.get('_device_supplements_deferred')
+        and not fields.get('_runtime_code')
+        and not fields.get('_detection_environment_review')
+        and not fields.get('_foreground_review_required')
+        and not fields.get('_network_blocking_dialog')
+        and not is_inferred_aggregation_result(fields)
+        and has_aggregation_type(fields)
+        and detection_field_issue(fields) is None)
+
+
+def has_finished_detection_snapshot(fields: dict[str, Any] | None) -> bool:
+    """A complete AF-only decision must not become an unrelated timeout.
+
+    This only selects the next field-gate branch. It never marks detection
+    ready for submission or changes an AF candidate into a verified key.
+    """
+    if has_completed_detection_outcome(fields):
+        return True
+    data = fields or {}
+    issue = detection_field_issue(data)
+    return bool(data.get('ok', True) and data.get('_autodetector_report_complete')
+        and not data.get('_device_supplements_deferred')
+        and not data.get('_runtime_code') and not data.get('_detection_environment_review')
+        and not data.get('_foreground_review_required') and not data.get('_network_blocking_dialog')
+        and not is_inferred_aggregation_result(data)
+        and has_aggregation_type(data) and has_any_ad_unit_id(data)
+        and normalize_optional_parameter(data.get('初始Activity'))
+        and not applovin_key_gate_issue(data)
+        and not (re.match(r'^(?:max|applovin)(?:\b|聚合)',
+                         normalize_optional_parameter(data.get('最终判断')), re.I)
+                 and not get_applovin_sdk_key(data))
+        and issue is not None and issue[0] == 'AF_KEY_EMPTY')
 
 
 def has_partial_aggregation_evidence(fields: dict[str, Any] | None, *, include_sdk_keys=True) -> bool:
@@ -605,7 +650,8 @@ def has_partial_aggregation_evidence(fields: dict[str, Any] | None, *, include_s
     # Rejected video/inter placeholders are diagnostics, not evidence of a
     # mediation platform. Real IDs/keys and conflicting platform evidence
     # still prevent a low-install package from being labeled white.
-    if (fields.get("_aggregation_evidence_conflict") or fields.get("_topon_config_candidate")
+    if (fields.get('_firebase_config_pending_validation') or fields.get('_host_admob_callbacks')
+            or fields.get('_tradplus_config_incomplete') or fields.get('_sdk_detection_evidence') or fields.get("_aggregation_evidence_conflict") or fields.get("_topon_config_candidate")
             or fields.get("_topon_init_call_detected") or fields.get("_topon_sdk_candidate")
             or fields.get("_tradplus_config_candidate") or fields.get("_admob_prefs_candidate")
             or fields.get("_tradplus_explicit_pending_validation") or fields.get("_max_prefs_pending_validation")
@@ -659,13 +705,20 @@ TRADPLUS_AD_IDS_EMPTY_NOTE = "TradPlus聚合未识别出聚合广告id，暂不�
 
 def detection_field_issue(fields: dict[str, Any] | None) -> tuple[str, str] | None:
     """Return the terminal field issue that needs one detection retry."""
+    interruption = (fields or {}).get('_final_supplement_interruption')
+    if interruption:
+        return interruption['code'], interruption['message']
     if (fields or {}).get('_runtime_code') == 'INJECTION_NETWORK_REVIEW':
         return 'INJECTION_NETWORK_REVIEW', '注入模块联网条件或网络请求异常，待复检'
     if (fields or {}).get('_foreground_review_required'):
         return 'APP_FOREGROUND_NOT_CONFIRMED', foreground_review_message(
             fields.get('_foreground_review_required') if isinstance(fields.get('_foreground_review_required'), dict) else {})
+    if (fields or {}).get('_detection_retry_regression'):
+        return 'DETECTION_RETRY_CHANGED', detection_history_message(fields)
     if (fields or {}).get('_detection_environment_code') in DETECTION_REVIEW_CODES:
         return fields['_detection_environment_code'], fields.get('_detection_environment_message') or '检测环境异常，待复检'
+    if (fields or {}).get('_supplement_cadence_deferred'):
+        return 'AGGREGATION_RESULT_INCOMPLETE', '本轮设备补查尚未完成，继续检测后再判定'
     if ((fields or {}).get('_network_blocking_dialog') or {}).get('confirmed'):
         return 'NETWORK_BLOCKING_DIALOG', '网络异常，暂不适配'
     if (fields or {}).get("_aggregation_evidence_conflict"):
@@ -680,16 +733,56 @@ def detection_field_issue(fields: dict[str, Any] | None) -> tuple[str, str] | No
         unsupported = attribution_gate_issue(fields)
         if unsupported:
             return unsupported
+    if (fields or {}).get('_firebase_config_pending_validation'):
+        return 'AGGREGATION_RESULT_INCOMPLETE', '已提取 Firebase 广告配置候选；需确认主平台、广告类型和当前生效配置后验证回放'
+    if (fields or {}).get('_host_admob_pending_validation'):
+        return 'AGGREGATION_RESULT_INCOMPLETE', '应用日志已确认 AdMob 广告加载；主要平台及真实展示仍需验证'
+    from sdk_runtime_guard import has_verified_topon_mode_failure
+    if has_verified_topon_mode_failure(fields or {}):
+        return 'DETECTION_SDK_ENVIRONMENT_REVIEW', 'TopOn广告位为Auto-load，当前插件手动load已被SDK拒绝且同会话失败，需人工检查插件加载接口；保留参数'
+    if ((fields or {}).get('_sdk_detection_evidence') and not has_aggregation_type(fields)
+            and not has_any_ad_unit_id(fields)):
+        from sdk_runtime_guard import DETECTION_CODE, DETECTION_MESSAGE
+        evidence = fields['_sdk_detection_evidence']
+        clues = []
+        if evidence.get('admob_module_load_failed'):
+            clues.append('AdMob动态广告模块加载失败（尚未确认是否由隔离引起）')
+        if evidence.get('max_initialization_not_ready'):
+            clues.append('MAX Unity接口持续提示未初始化')
+        return DETECTION_CODE, DETECTION_MESSAGE + ('\n线索：' + '；'.join(clues) if clues else '')
     if (fields or {}).get('_invalid_ad_ids_rejected') and not has_any_ad_unit_id(fields):
         return 'AGGREGATION_RESULT_INCOMPLETE', '残缺或无效广告位已剔除，需补查完整 ID 后复检'
     if (fields or {}).get("_admob_prefs_pending_validation"):
         return "AGGREGATION_RESULT_INCOMPLETE", "检测到 AdMob 广告位级聚合配置，需确认当前主要平台及生效策略并验证回放"
     if (fields or {}).get("_max_prefs_pending_validation"):
         return "AGGREGATION_RESULT_INCOMPLETE", "已提取 MAX 最新配置广告位候选，需确认本轮生效策略并验证回放"
+    if (fields or {}).get('_tradplus_config_pending_validation'):
+        return 'AGGREGATION_RESULT_INCOMPLETE', '已提取TradPlus带类型缓存广告位，主平台仍需当前初始化或广告回调确认，需人工检查'
+    if (fields or {}).get('_tradplus_config_incomplete') and not has_any_ad_unit_id(fields):
+        return 'AGGREGATION_RESULT_INCOMPLETE', 'TradPlus本地配置补查未完成，不能据此判定无广告ID，需人工检查'
+    if (fields or {}).get('_tradplus_apk_incomplete') and not has_any_ad_unit_id(fields):
+        return 'AGGREGATION_RESULT_INCOMPLETE', 'TradPlus聚合已识别，包体广告位解析未完成，需人工检查'
     if (fields or {}).get("_tradplus_explicit_pending_validation"):
+        data = fields or {}
+        # Unknown format is different from unknown mediation ownership.
+        # Preserve untyped native candidates without promoting any to an ID.
+        verdict = normalize_optional_parameter(data.get('最终判断'))
+        native_verdict = normalize_optional_parameter(data.get('_autodetector_final_verdict'))
+        if (data.get('_autodetector_report_complete')
+                and re.match(r'^TradPlus(?:聚合|$)', verdict, re.I)
+                and verdict == native_verdict
+                and not any(word in verdict for word in ('待确认','疑似','推断','候选','待验证'))
+                and not data.get('_runtime_code') and not data.get('_device_supplements_deferred')
+                and data.get('_tradplus_untyped_candidates')
+                and not data.get('_tradplus_explicit_candidates')
+                and str(data.get('_tradplus_explicit_evidence') or '').startswith('TradPlus 原生日志 unitId 候选')
+                and not has_any_ad_unit_id(data)):
+            return TRADPLUS_AD_IDS_EMPTY_CODE, TRADPLUS_AD_IDS_EMPTY_NOTE
         return "AGGREGATION_RESULT_INCOMPLETE", "检测到 TradPlus 专属广告位字段，需确认主要平台及实际生效配置并验证回放"
     if (fields or {}).get("_admob_assets_pending_validation"):
         return "AGGREGATION_RESULT_INCOMPLETE", "已提取 AdMob 包内广告配置候选，需确认实际生效配置并验证回放"
+    if (fields or {}).get('_topon_apk_pending_validation'):
+        return ('AGGREGATION_NOT_CONFIRMED', 'TopOn APK初始化及类型映射已提取候选，缺少活跃策略或真实广告回调确认，需人工检查')
     if (fields or {}).get("_topon_presets_pending_validation"):
         return "AGGREGATION_RESULT_INCOMPLETE", "已提取 TopOn APK预置广告位候选，需核对当前策略并验证回放"
     unsupported_aggregation = aggregation_gate_issue(fields)
@@ -705,7 +798,7 @@ def detection_field_issue(fields: dict[str, Any] | None) -> tuple[str, str] | No
         if (fields or {}).get("_tradplus_config_candidate"):
             return "AGGREGATION_RESULT_INCOMPLETE", "检测到 TradPlus 集成与配置状态，主要聚合和广告位待验证"
         if (fields or {}).get("_topon_sdk_candidate") and not (fields or {}).get("_topon_init_call_detected"):
-            return "AGGREGATION_RESULT_INCOMPLETE", "检测到新版 TopOn 集成，配置与广告位待验证"
+            return "AGGREGATION_RESULT_INCOMPLETE", "检测到 TopOn/ThinkUp 集成，配置与广告位待验证"
         if has_partial_aggregation_evidence(fields):
             return (
                 "AGGREGATION_RESULT_INCOMPLETE",
@@ -735,6 +828,9 @@ def detection_field_issue(fields: dict[str, Any] | None) -> tuple[str, str] | No
         return TRADPLUS_AD_IDS_EMPTY_CODE, TRADPLUS_AD_IDS_EMPTY_NOTE
     if requires_af_key(fields) and not get_af_key(fields):
         return "AF_KEY_EMPTY", "af_key为空，再次确认"
+    key_error = af_submission_error(fields)
+    if key_error:
+        return 'AF_KEY_EMPTY', key_error
     missing_applovin_key = applovin_key_gate_issue(fields)
     if missing_applovin_key:
         return missing_applovin_key
@@ -827,14 +923,40 @@ def build_aggregation_assessment(fields: dict[str, Any] | None) -> dict[str, Any
                 "检测到至少一个有效广告 ID，临时按 MAX 提交并要求回放验证",
             ]
         )
+    elif fields.get('_firebase_config_pending_validation') or fields.get('_host_admob_pending_validation'):
+        method = '应用广告回调与本地配置补查（待验证）'
+        confidence = '中'
+        if fields.get('_host_admob_callbacks'):
+            evidence.append('同轮同进程广告位加载开始/成功回调；加载不等于展示或主聚合确认')
+        if fields.get('_firebase_config_pending_validation'):
+            evidence.append('目标包 Firebase activate/defaults 广告位及开关；配置候选禁止自动提交')
+    elif verdict and fields.get('_max_restart_revalidated'):
+        method = '重启后MAX原生配置与广告位重新核验'
+        confidence = '高'
+        evidence.append('同一任务历史完整结果仅作对照；当前进程MAX提供商、SDK Key与两类原生加载回调重新一致，设备/UID/PID及启动入口已核验；加载不等于展示')
+    elif verdict and fields.get("_aggregation_platform_corrected") == "family_to_admob_parent":
+        method = "应用初始化与广告源归属核对"
+        confidence = "高"
+        evidence.extend([
+            "同轮同进程 LevelPlay 标记由 AdMob 接入，应用收到 GoogleMobileAds 初始化及 IronSource 广告源就绪回调",
+            "已纠正插件主聚合判断；广告位仅取该进程完整报告的 AdMob 分组，尚不代表真实展示",
+        ])
     elif verdict and fields.get("_aggregation_platform_corrected") == "unknown_to_topon_config":
         method = "目标包TopOn配置补查"
         confidence = "高"
         evidence.extend([
-            "AutoDetector 未确认主要聚合平台，本轮存在 TopOn 配置或 ThinkUp 初始化调用线索",
+            "AutoDetector 未确认主要聚合平台，本轮存在 TopOn 配置、ThinkUp 初始化调用或目标 APK 集成线索",
             "UID 唯一目标包、唯一 AP_SY App ID 与有效 PL_SY 策略广告类型均已校验",
             "配置证据确认 TopOn；仍需目标广告位真实回放验证",
         ])
+    elif verdict and fields.get('_topon_apk_pending_validation'):
+        method = 'TopOn APK初始化与类型映射候选'
+        confidence = '中；展示未验证'
+        evidence.append('目标包唯一AP_SY App ID与Application启动实参一致，广告位与明确类型映射对应；候选禁止自动提交')
+    elif verdict and fields.get('_tradplus_config_evidence'):
+        method = '目标包TradPlus广告位策略补查'
+        confidence = '配置类型确认；主平台及展示待验证' if fields.get('_tradplus_config_pending_validation') else '配置类型确认；展示未验证'
+        evidence.append('UID唯一目标包、稳定的数据库及WAL快照，AdUnitConfig聚合位主键与根adType/interstitial/2及非空瀑布配置对应；排除开屏与原生')
     elif verdict and fields.get("_topon_presets_pending_validation"):
         method = "TopOn APK预置策略候选（待验证）"
         confidence = "中"
@@ -855,6 +977,10 @@ def build_aggregation_assessment(fields: dict[str, Any] | None) -> dict[str, Any
         method = "AdMob包内配置候选（待验证）"
         confidence = "中"
         evidence.append("目标包 Manifest、本轮日志与启用配置 App ID 匹配；静态广告位仍需确认，禁止自动提交")
+    elif verdict and fields.get('_tradplus_apk_evidence'):
+        method = "AutoDetector聚合确认 + APK广告位类型补查"
+        confidence = "高（聚合类型）；广告位静态类型确认，展示待验证"
+        evidence.append("目标安装包初始化实参关联TradPlus插屏/激励构造调用；静态类型不代表回放成功")
     elif verdict:
         method = "AutoDetector明确判断"
         confidence = "高"
@@ -964,24 +1090,39 @@ def build_aggregation_assessment(fields: dict[str, Any] | None) -> dict[str, Any
         auto_submit = True
     else:
         auto_submit = issue is None and bool(activity)
+    replay_verified_without_af = bool(
+        fields.get('_af_key_missing_replay_verified') is True
+        and issue and issue[0] == 'AF_KEY_EMPTY' and activity
+        and not fields.get('_runtime_code') and not fields.get('_detection_environment_review')
+        and has_any_ad_unit_id(fields) and not applovin_key_gate_issue(fields))
     if not activity and not terminal_note_only:
         evidence.append("缺少初始 Activity，禁止自动提交")
-    if issue and not terminal_note_only:
+    if replay_verified_without_af:
+        evidence.append('af_key仍为空；本轮至少一类目标广告真实展示已验证，适配通过；不代表归因有效或AF Key已验证')
+    elif issue and not terminal_note_only:
         evidence.append(f"阻断原因：{issue[1]}")
         if fields.get("_aggregation_evidence_conflict"):
             confidence = "待确认"
     if fields.get("广告ID来源详情"):
-        label = "TopOn 策略缓存" if fields.get("广告ID识别来源") == "topon_config_strategy" else "providerOrder 配置"
+        label = {'topon_config_strategy': 'TopOn 策略缓存',
+                 'tradplus_config_strategy': 'TradPlus数据库带类型广告位策略',
+                 'topon_apk_initializers': 'TopOn APK初始化与类型映射候选',
+                 'firebase_ad_config': 'Firebase 配置候选',
+                 'tradplus_apk_typed_calls': 'TradPlus包体初始化与广告类型调用关联',
+                 'admob_host_callbacks': '应用广告加载回调'}.get(fields.get('广告ID识别来源'), 'providerOrder 配置')
         evidence.append(f"广告 ID 补充来源：目标包 {label}；需真实广告回放验证")
     elif terminal_note_only:
         evidence.append(f"终态规则：{issue[1]}，仅提交备注字段并跳过回放")
     return {
         "method": method,
+        "field_checks": {"af_key": key_assessment(fields)},
         "confidence": confidence,
         "evidence": evidence,
         "auto_submit": auto_submit,
+        "replay_verified_without_af_key": replay_verified_without_af,
         "policy": (
-            "仅提交备注并跳过回放"
+            "本轮回放已通过；af_key仍为空，再次提交需校验空AF试播条件"
+            if replay_verified_without_af else "仅提交备注并跳过回放"
             if auto_submit and terminal_note_only
             else ("允许自动提交" if auto_submit else "禁止自动提交")
         ),
@@ -1007,8 +1148,11 @@ def restart_app_for_aggregation_detection(package_name: str) -> tuple[bool, str]
         return False, "缺少包名，无法重启应用"
     adb = get_adb_path()
     try:
-        stopped = subprocess.run(
+        from device_operation_audit import run_audited
+        stopped = run_audited(
             [adb, "shell", "am", "force-stop", package_name],
+            runner=subprocess.run, source='automation_adaptation.restart_detection',
+            reason='重新检测聚合参数前停止应用',
             capture_output=True,
             text=True,
             timeout=15,
@@ -1053,6 +1197,7 @@ def restart_app_for_aggregation_detection(package_name: str) -> tuple[bool, str]
         return False, "重新启动应用超时"
 
 
+@preserve_detection_history
 def detect_aggregation_with_one_retry(
     package_name: str,
     extract_fields,
@@ -1074,6 +1219,7 @@ def detect_aggregation_with_one_retry(
     clock=None,
     wall_clock=None,
     final_extract_fields=None,
+    final_supplement_fields=None,
 ) -> dict[str, Any]:
     """Extract aggregation fields and retry once after restarting the app."""
     progress = on_progress or (lambda _text: None)
@@ -1083,6 +1229,56 @@ def detect_aggregation_with_one_retry(
     if wall_clock is not None:
         clock_options['wall_clock'] = wall_clock
     initial_budget = ElapsedBudget(initial_wait_seconds, **clock_options)
+    def finish_supplements(snapshot):
+        if not snapshot.get('_device_supplements_deferred') or final_supplement_fields is None:
+            return snapshot
+        def interruption():
+            if stop_event is not None and stop_event.is_set():
+                return {'code': 'AUTOMATION_STOPPED', 'message': '用户已停止自动化检测'}
+            if runtime_check is not None:
+                runtime = dict(runtime_check() or {})
+                if runtime and not runtime.get('ok', True):
+                    return {'code': runtime.get('code', 'APP_EXITED_DURING_AUTOMATION'),
+                            'message': runtime.get('message', '应用在补查过程中异常退出')}
+            return None
+        blocked = interruption()
+        if blocked:
+            return dict(snapshot, _final_supplement_interruption=blocked)
+        progress('判定前核对本轮设备配置与参数来源')
+        from automation_timing import operation_budget
+        from detection_review_notes import SUPPLEMENT_CODE, supplement_failure
+        with operation_budget(12) as budget:
+            for attempt in (1, 2):
+                if attempt > 1:
+                    blocked = interruption()
+                    if blocked:
+                        return dict(snapshot, _final_supplement_interruption=blocked)
+                try:
+                    latest = dict(final_supplement_fields())
+                except (OSError, subprocess.SubprocessError) as exc:
+                    latest = {'ok': False, 'error': type(exc).__name__ + ': ' + str(exc),
+                              '_transient': isinstance(exc, subprocess.TimeoutExpired)}
+                blocked = interruption()
+                if blocked:
+                    return dict(snapshot, _final_supplement_interruption=blocked)
+                failed = not latest.get('ok', True) or latest.get('_device_supplements_deferred')
+                if budget.remaining <= 0:
+                    latest = dict(latest, ok=False, error='设备补查总时间预算已用尽')
+                    break
+                if not failed or not (latest.get('_transient') or latest.get('_device_supplements_deferred')) or attempt == 2:
+                    break
+                progress('设备补查尚未完成，短复读一次（两次共用12秒预算）')
+        if not latest.get('ok', True) or latest.get('_device_supplements_deferred'):
+            if latest.get('_runtime_code'):
+                return dict(snapshot, _final_supplement_interruption={
+                    'code': latest['_runtime_code'], 'message': latest.get('error') or '设备参数读取失败'})
+            note = supplement_failure(latest, attempt, budget.limit)
+            result = detection_review(snapshot, SUPPLEMENT_CODE, note)['fields']
+            result['_supplement_failure'] = {'attempts': attempt, 'budget_seconds': budget.limit,
+                                             'error': note, 'elapsed_seconds': round(budget.elapsed, 3)}
+            return result
+        return latest
+
     def recover_late_result(snapshot, attempts):
         # Only an unfinished report gets a bounded, log-only settling window.
         # The caller scopes this reader to the current UID and restart window.
@@ -1111,6 +1307,7 @@ def detect_aggregation_with_one_retry(
                                 message=latest.get('error', '最终日志读取失败'), fields=latest, attempts=attempts)
             elif (tail_budget.elapsed <= tail_budget.limit
                   and latest.get('_autodetector_report_complete')):
+                latest = finish_supplements(latest)
                 late_issue = detection_field_issue(latest)
                 latest['_aggregation_detection_attempts'] = attempts
                 latest['_late_detection_recovered'] = True
@@ -1126,6 +1323,9 @@ def detect_aggregation_with_one_retry(
         return None
 
     def timed_out(snapshot, budget, attempts):
+        issue = detection_field_issue(snapshot)
+        if issue and issue[0] == 'DETECTION_SDK_ENVIRONMENT_REVIEW':
+            return dict(ok=False, code=issue[0], message=issue[1], fields=snapshot, attempts=attempts)
         recovered = recover_late_result(snapshot, attempts)
         if recovered is not None:
             return recovered
@@ -1133,8 +1333,13 @@ def detect_aggregation_with_one_retry(
             '检测阶段实际耗时超过预算，保留已识别参数，待复检', timing=budget.snapshot())
         result['attempts'] = attempts
         return result
+    if stop_event is not None and stop_event.is_set():
+        return dict(ok=False, code='AUTOMATION_STOPPED', message='用户已停止自动化检测',
+                    fields=dict(first_fields or {}), attempts=1)
     fields = dict(first_fields) if first_fields is not None else dict(extract_fields())
-    if first_fields is None and initial_budget.limit > 0 and initial_budget.elapsed > initial_budget.limit + 5 and not has_completed_empty_detection(fields):
+    if first_fields is not None:
+        fields = finish_supplements(fields)
+    if first_fields is None and initial_budget.limit > 0 and initial_budget.elapsed > initial_budget.limit + 5 and not has_finished_detection_snapshot(fields):
         return timed_out(fields, initial_budget, 1)
     if not fields.get("ok", True):
         if first_fields is None and fields.get("_transient"):
@@ -1151,7 +1356,7 @@ def detect_aggregation_with_one_retry(
                 "attempts": 1,
             }
     first_issue = detection_field_issue(fields)
-    if first_issue and first_issue[0] in DETECTION_REVIEW_CODES:
+    if first_issue and (first_issue[0] in DETECTION_REVIEW_CODES or fields.get('_final_supplement_interruption')):
         return {'ok': False, 'code': first_issue[0], 'message': first_issue[1], 'fields': fields, 'attempts': 1}
     first_was_inferred = is_inferred_aggregation_result(fields)
     if first_was_inferred and retry_inferred:
@@ -1170,7 +1375,7 @@ def detect_aggregation_with_one_retry(
         while initial_elapsed < initial_wait_seconds:
             initial_elapsed = max(initial_elapsed, int(initial_budget.elapsed))
             if initial_elapsed >= initial_wait_seconds:
-                if initial_budget.elapsed > initial_budget.limit + 5 and not has_completed_empty_detection(fields):
+                if initial_budget.elapsed > initial_budget.limit + 5 and not has_finished_detection_snapshot(fields):
                     return timed_out(fields, initial_budget, 1)
                 break
             if first_issue[0] == "UNSUPPORTED_AGGREGATION" or (
@@ -1210,7 +1415,7 @@ def detect_aggregation_with_one_retry(
             sleep(sleep_for)
             initial_elapsed += sleep_for
             snapshot = dict(extract_fields())
-            if initial_budget.elapsed > initial_budget.limit + 5 and not has_completed_empty_detection(snapshot):
+            if initial_budget.elapsed > initial_budget.limit + 5 and not has_finished_detection_snapshot(snapshot):
                 return timed_out(snapshot if snapshot.get('ok', True) else fields, initial_budget, 1)
             if not snapshot.get("ok", True):
                 if snapshot.get("_transient"):
@@ -1244,6 +1449,12 @@ def detect_aggregation_with_one_retry(
                     "fields": fields,
                     "attempts": 1,
                 }
+    fields = finish_supplements(fields)
+    first_issue = detection_field_issue(fields)
+    if first_issue and (first_issue[0] in DETECTION_REVIEW_CODES or fields.get('_final_supplement_interruption')):
+        return dict(ok=False, code=first_issue[0], message=first_issue[1], fields=fields, attempts=1)
+    if first_was_inferred and retry_inferred and first_issue is None:
+        first_issue = ('AGGREGATION_TYPE_INFERRED', '聚合类型暂按 IronSource 推断，需要重启游戏复检明确结果')
     if first_issue is None:
         fields["_aggregation_detection_attempts"] = 1
         return {
@@ -1312,7 +1523,7 @@ def detect_aggregation_with_one_retry(
     while elapsed <= hard_timeout:
         elapsed = max(elapsed, int(retry_budget.elapsed))
         if hard_timeout > 0 and elapsed > hard_timeout:
-            if retry_budget.elapsed > hard_timeout + 5 and not has_completed_empty_detection(second_fields):
+            if retry_budget.elapsed > hard_timeout + 5 and not has_finished_detection_snapshot(second_fields):
                 return timed_out(second_fields or fields, retry_budget, 2)
             break
         if stop_event is not None and stop_event.is_set():
@@ -1340,7 +1551,7 @@ def detect_aggregation_with_one_retry(
                 f"{max(0, hard_timeout - elapsed)} 秒）"
             )
         snapshot = dict(extract_fields())
-        if hard_timeout > 0 and retry_budget.elapsed > hard_timeout + 5 and not has_completed_empty_detection(snapshot):
+        if hard_timeout > 0 and retry_budget.elapsed > hard_timeout + 5 and not has_finished_detection_snapshot(snapshot):
             return timed_out(snapshot if snapshot.get('ok', True) else (second_fields or fields), retry_budget, 2)
         if not snapshot.get("ok", True):
             if snapshot.get("_transient"):
@@ -1444,6 +1655,16 @@ def detect_aggregation_with_one_retry(
             "fields": last_transient_error,
             "attempts": 2,
         }
+    second_fields = finish_supplements(second_fields)
+    second_issue = detection_field_issue(second_fields)
+    if second_fields.get('_final_supplement_interruption'):
+        return dict(ok=False, code=second_issue[0], message=second_issue[1], fields=second_fields, attempts=2)
+    if is_inferred_aggregation_result(second_fields) and second_issue is None:
+        second_issue = ('AGGREGATION_TYPE_INFERRED', '第二次仍只能根据 video/inter 推断 IronSource')
+    if second_issue is None:
+        second_fields['_aggregation_detection_attempts'] = 2
+        return dict(ok=True, code='AGGREGATION_TYPE_DETECTED_AFTER_RETRY',
+                    message='最终设备补查取得聚合参数', fields=second_fields, attempts=2)
     recovered = recover_late_result(second_fields, 2)
     if recovered is not None:
         return recovered
@@ -1478,6 +1699,8 @@ def aggregation_verdict_display(data: dict[str, Any]) -> str:
     if data.get("_topon_init_call_detected") and not has_aggregation_type(dict(data)):
         return "待确认（检测到 ThinkUp/TopOn 初始化调用，参数待验证）"
     if not has_aggregation_type(dict(data)):
+        if data.get('_firebase_config_pending_validation'):
+            return '待确认（本地广告配置包含候选参数，主平台待验证）'
         if data.get("_tradplus_explicit_pending_validation"):
             return "待确认（检测到 TradPlus 专属广告位字段，主要平台待验证）"
         if data.get("_admob_prefs_pending_validation"):
@@ -1485,7 +1708,7 @@ def aggregation_verdict_display(data: dict[str, Any]) -> str:
         if data.get("_tradplus_config_candidate"):
             return "待确认（检测到 TradPlus 集成与配置，广告位待验证）"
         if data.get("_topon_sdk_candidate"):
-            return "待确认（检测到新版 TopOn 集成，配置待验证）"
+            return "待确认（检测到 TopOn/ThinkUp 集成，配置待验证）"
     return str(data.get("最终判断") or "")
 
 
@@ -1501,6 +1724,14 @@ def format_aggregation_fields(data: dict[str, Any]) -> str:
         f"自动提交策略:{assessment['policy']}",
         f"初始Activity:{data.get('初始Activity', '')}",
     ]
+    from firebase_ad_config import parameter_evidence_rows
+    lines.extend(label+':'+value for label, value in parameter_evidence_rows(data))
+    if 'appsflyer' in str(data.get('归因平台','')).casefold() or data.get('_af_key_candidates'):
+        status = key_assessment(data)
+        labels = {'verified':'已核实初始化或明确配置来源', 'candidate':'仅候选，禁止作为 Key 回填',
+                  'invalid':'无效值已剔除', 'conflict':'来源冲突，禁止回填',
+                  'missing':'未找到', 'format_only':'仅格式通过，来源未独立核实'}
+        lines.append('af_key校验:'+labels[status['status']])
     if data.get('_tradplus_splash_ids'):
         lines.append('TradPlus开屏广告ID（不回填插屏/激励）:' + ', '.join(data['_tradplus_splash_ids']))
     if data.get('_tradplus_untyped_candidates'):
@@ -1540,16 +1771,20 @@ def format_aggregation_fields(data: dict[str, Any]) -> str:
     if ad_id_source:
         source_label = {
             "admob_runtime_log_correlation": "AdMob运行期日志关联",
+            "admob_parent_owned_detector_report": "AdMob主聚合归属核对及本进程完整报告",
             "max_runtime_log_explicit": "MAX运行期日志明确字段",
             "ironsource_runtime_log_explicit": "IronSource运行期日志明确字段",
             "levelplay_runtime_log_explicit": "LevelPlay运行期日志明确字段",
             "topon_runtime_log_explicit": "TopOn运行期日志明确字段",
             "topon_config_strategy": "TopOn数据库与有效策略缓存",
+            "tradplus_config_strategy": "TradPlus数据库带类型广告位策略",
+            "topon_apk_initializers": "TopOn APK初始化与类型映射候选（待验证）",
             "fyber_runtime_log_explicit": "Fyber运行期日志明确字段",
             "admob_apk_assets": "AdMob包内广告配置候选（待验证）",
             "admob_preferences": "AdMob广告位级聚合配置（待验证）",
             "max_preferences": "MAX最新配置候选（待验证）",
             "tradplus_explicit_fields": "TradPlus专属字段候选（待验证）",
+            "tradplus_apk_typed_calls": "TradPlus包体初始化与广告类型调用关联",
             "topon_apk_presets": "TopOn APK预置策略候选（待验证）",
         }.get(ad_id_source, ad_id_source)
         lines.append(f"广告ID识别方式:{source_label}")
@@ -1569,11 +1804,20 @@ def format_aggregation_fields(data: dict[str, Any]) -> str:
         lines.append("运行时候选广告ID:" + ", ".join(runtime_candidates))
     if data.get("_max_prefs_read"):
         lines.append("MAX配置补查:" + str(data["_max_prefs_read"]))
+    if data.get('_tradplus_config_read'):
+        lines.append('TradPlus配置补查:' + str(data['_tradplus_config_read']))
+    if data.get('_topon_apk_probe'):
+        lines.append('TopOn包体补查:' + str(data['_topon_apk_probe']))
+    if data.get("_tradplus_apk_probe"):
+        lines.append("TradPlus包体补查:" + str(data["_tradplus_apk_probe"]))
+    if data.get('TopOn加载方式'):
+        lines.append('TopOn加载方式:' + str(data['TopOn加载方式']))
     if data.get("_tradplus_explicit_evidence"):
         lines.append("TradPlus字段线索:" + str(data["_tradplus_explicit_evidence"]))
         for field, ids in data.get("_tradplus_explicit_candidates", {}).items():
             if ids:
                 lines.append("TradPlus候选" + field + ":" + ", ".join(ids))
+    lines.extend(detection_history_lines(data))
     return "\n".join(lines)
 
 
@@ -1659,7 +1903,12 @@ def add_automation_comment_once(
         else:
             current_run.append(story)
     if any(marker in str(story.get("text") or "") for story in current_run):
-        return False
+        # A success before a later failed/reviewed run must not suppress the
+        # new verified success. Keep history, deduplicate consecutive outcomes.
+        latest = next((str(s.get('text') or '') for s in reversed(current_run)
+                       if str(s.get('text') or '').startswith(AUTOMATION_COMMENT_PREFIX)), '')
+        if code not in {'AGGREGATION_REPLAY_SUCCESS', 'AGGREGATION_REPLAY_PARTIAL_SUCCESS'} or latest.startswith(marker):
+            return False
     body = format_manual_review_note(code, text)
     client.stories.create_comment(task_gid, marker + ("\n" + body if body else ""))
     return True
@@ -1674,6 +1923,9 @@ def validate_backend_fields(
 ) -> list[str]:
     """Return validation errors before opening the automation browser step."""
     errors: list[str] = []
+    key_error = af_submission_error(fields, allow_empty=allow_missing_af_key)
+    if key_error:
+        errors.append(key_error)
     if allow_missing_af_key and any(fields.get(k) for k in (
         '_runtime_code', '_detection_environment_review', '_foreground_review_required',
         '_network_blocking_dialog')):
@@ -2315,6 +2567,9 @@ def clear_backend_adaptation_via_api(
     session: Any = None,
     journal=None,
     preserve_parameters: bool = False,
+    stop_event=None,
+    on_progress=None,
+    cache_context=None,
 ) -> dict[str, Any]:
     """Clear an inferred aggregation submission after replay cannot verify it."""
     missing = []
@@ -2353,84 +2608,67 @@ def clear_backend_adaptation_via_api(
     }
     http = session or requests.Session()
     journal = journal or BackendWriteJournal()
+    intent = {'note': str(note).strip(), 'preserve_parameters': bool(preserve_parameters),
+              'user_name': str(user_name).strip() or 'rain'}
+    if stop_event is not None and stop_event.is_set():
+        return {'ok':False, 'code':'AUTOMATION_CANCELLED', 'message':'用户已停止自动化'}
     try:
-        payload, receipt = prepare_protected_backend_write(
-            http, api_url=api_url, headers=headers, payload=payload,
-            timeout_seconds=timeout_seconds, journal=journal, terminal_note=note,
-            preserve_parameters=preserve_parameters,
-        )
-    except (requests.RequestException, ValueError, OSError) as exc:
-        return {"ok": False, "code": "BACKEND_PROTECTION_FAILED",
-                "message": f"后台数据保护检查未通过，未清空参数：{exc}"}
-    try:
-        response = http.post(
-            submit_url,
-            headers=headers,
-            json=payload,
-            timeout=max(10, min(int(timeout_seconds), 120)),
-        )
-        response.raise_for_status()
-        body = response.json()
-    except requests.Timeout:
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_TIMEOUT",
-            "message": "清空后台适配参数超时",
-        }
-    except (requests.RequestException, ValueError) as exc:
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_FAILED",
-            "message": f"清空后台适配参数失败：{exc}",
-        }
+        pending = journal.pending_cache(submit_url, package_name, intent=intent)
+        resumed = pending is not None
+        if pending:
+            receipt, saved = pending
+            payload = saved['submitted']
+            if payload.get('package_name') != package_name:
+                raise ValueError('待补缓存记录包名不一致')
+            current = verify_backend_persisted_record(http, api_url=api_url, headers=headers,
+                payload=payload, timeout_seconds=timeout_seconds, attempts=1,
+                delay_seconds=0, sleep=sleep)
+            if not current.get('ok'):
+                return {'ok':False, 'code':'BACKEND_CLEAR_PENDING_CHANGED',
+                        'message':'后台当前状态与待补记录不一致或无法确认；未重新提交或清空参数',
+                        'resumed_cache_only':True}
+            if on_progress:
+                on_progress('后台回读与待补记录一致，仅补做缓存刷新，不重复提交参数')
+        else:
+            payload, receipt = prepare_protected_backend_write(
+                http, api_url=api_url, headers=headers, payload=payload,
+                timeout_seconds=timeout_seconds, journal=journal, terminal_note=note,
+                preserve_parameters=preserve_parameters,
+            )
+    except (requests.RequestException, ValueError, OSError, KeyError) as exc:
+        return {'ok':False, 'code':'BACKEND_PROTECTION_FAILED',
+                'message':f'后台数据保护检查未通过，未清空参数：{exc}'}
+    if not resumed:
+        try:
+            response = http.post(submit_url, headers=headers, json=payload,
+                                 timeout=max(10, min(int(timeout_seconds), 120)))
+            response.raise_for_status()
+            body = response.json()
+        except requests.Timeout:
+            return {'ok':False, 'code':'BACKEND_CLEAR_TIMEOUT', 'message':'清空后台适配参数超时'}
+        except (requests.RequestException, ValueError) as exc:
+            return {'ok':False, 'code':'BACKEND_CLEAR_FAILED', 'message':f'清空后台适配参数失败：{exc}'}
+        record = body.get('data') if isinstance(body, dict) else None
+        if not isinstance(body, dict) or body.get('code') != 200 or not isinstance(record, dict):
+            return {'ok':False, 'code':'BACKEND_CLEAR_REJECTED', 'message':'后台未接受适配参数清空请求'}
+        mismatches = _verify_backend_response_record(payload, record)
+        if mismatches:
+            return {'ok':False, 'code':'BACKEND_CLEAR_VERIFY_FAILED',
+                    'message':'后台清空响应字段不一致：' + ', '.join(mismatches)}
+        try:
+            journal.mark_cache_pending(receipt, intent=intent, context=cache_context)
+        except (OSError, ValueError) as exc:
+            return {'ok':False, 'code':'BACKEND_CACHE_STATE_FAILED',
+                    'message':f'后台已接受提交，但缓存恢复记录保存失败：{exc}'}
 
-    record = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(body, dict) or body.get("code") != 200 or not isinstance(record, dict):
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_REJECTED",
-            "message": "后台未接受适配参数清空请求",
-        }
-    mismatches = _verify_backend_response_record(payload, record)
-    if mismatches:
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_VERIFY_FAILED",
-            "message": "后台清空响应字段不一致：" + ", ".join(mismatches),
-        }
-
-    try:
-        cache_response = _get_with_system_ca_retry(
-            http,
-            BACKEND_CACHE_CLEAR_URL,
-            headers=headers,
-            params={"package_name": package_name},
-            timeout=max(10, min(int(timeout_seconds), 120)),
-        )
-        cache_response.raise_for_status()
-        cache_body = cache_response.json()
-    except requests.Timeout:
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_CACHE_TIMEOUT",
-            "message": "适配参数已清空，但刷新 A2 包缓存超时",
-        }
-    except (requests.RequestException, ValueError) as exc:
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_CACHE_FAILED",
-            "message": f"适配参数已清空，但刷新 A2 包缓存失败：{exc}",
-        }
-    if (
-        not isinstance(cache_body, dict)
-        or cache_body.get("code") != 200
-        or str(cache_body.get("message") or "").casefold() != "success"
-    ):
-        return {
-            "ok": False,
-            "code": "BACKEND_CLEAR_CACHE_REJECTED",
-            "message": "适配参数已清空，但清缓存接口返回异常",
-        }
+    from backend_cache import refresh_cache
+    cache = refresh_cache(lambda url, **kwargs: _get_with_system_ca_retry(http, url, **kwargs),
+        url=BACKEND_CACHE_CLEAR_URL, headers=headers, package=package_name,
+        timeout=max(1, min(int(timeout_seconds), 10)), sleep=sleep,
+        stop_event=stop_event, on_progress=on_progress)
+    if cache.get('cancelled'):
+        return {'ok':False, 'code':'AUTOMATION_CANCELLED', 'message':'用户已停止自动化，已保存缓存待补步骤',
+                'cache_refresh':cache, 'snapshot_path':str(receipt)}
 
     readback = verify_backend_persisted_record(
         http,
@@ -2446,16 +2684,30 @@ def clear_backend_adaptation_via_api(
         return {
             **readback,
             "code": "BACKEND_CLEAR_READBACK_FAILED",
-            "message": "已提交清空并刷新缓存，但后台回读未确认全部字段已清空："
+            "cache_refresh": cache,
+            "snapshot_path": str(receipt),
+            "message": "后台终态提交后回读未确认："
             + str(readback.get("message") or ""),
         }
     try:
         journal.confirm(receipt, readback.get("record") or {})
+        if cache["ok"]:
+            journal.complete_cache(receipt)
     except (OSError, ValueError) as exc:
         return {"ok": False, "code": "BACKEND_SNAPSHOT_CONFIRM_FAILED",
                 "message": f"后台终态已生效，但本地快照确认失败：{exc}"}
+    if not cache['ok']:
+        return {'ok':False, 'code':'BACKEND_CLEAR_CACHE_PENDING',
+                'message':'后台参数和备注已回读确认；A2包缓存刷新未完成，已保存待补步骤：'+cache['message'],
+                'backend_readback_verified':True, 'cache_pending':True,
+                'cache_refresh':cache, 'snapshot_path':str(receipt),
+                'resumed_cache_only':resumed, 'backend_record':readback.get('record')}
     return {
         "ok": True,
+        "cache_refresh": cache,
+        "backend_readback_verified": True,
+        "snapshot_path": str(receipt),
+        "resumed_cache_only": resumed,
         "code": "BACKEND_NOTE_UPDATED" if preserve_parameters else "BACKEND_ADAPTATION_CLEARED",
         "message": "后台备注已更新，已有适配参数已保留，并刷新缓存及回读确认" if preserve_parameters else "后台适配参数已全部清空、备注已保留，并刷新缓存及回读确认",
         "backend_record": readback.get("record"),
@@ -2477,6 +2729,9 @@ def submit_precheck_blacklist_via_api(
 ) -> dict[str, Any]:
     """Persist a Block decision, disable A2, refresh cache, and verify both fields."""
     code = str((result or {}).get("code") or "").strip().upper()
+    if code == "ALL_NETWORK_NO_PACKAGE":
+        return {"ok": True, "code": "NO_PACKAGE_ASANA_ONLY",
+                "message": "全网无包，暂不适配；不执行加黑、修改 A2 或刷新包缓存"}
     login_codes = {"GOOGLE_LOGIN_REQUIRED", "GOOGLE_LOGIN_REVIEW", "LOGIN_ENTRY_REVIEW"}
     if code in login_codes or ((result or {}).get("launch_result") or {}).get("code") in login_codes:
         return {"ok": False, "code": "LOGIN_REVIEW_ASANA_ONLY",
@@ -2642,6 +2897,53 @@ def submit_precheck_blacklist_via_api(
         if attempt < attempts and readback_delay_seconds > 0:
             sleep(readback_delay_seconds)
 
+    reason_submit_status = 'not_needed'
+    # The S10 endpoint selects a switch-only branch when a2_open is present.
+    # A confirmed switch write with a still-empty reason needs one *separate*
+    # edit-form submission (the same fields used by the backend page).
+    # Never repeat an ambiguous write or overwrite a concurrent/nonempty reason.
+    if (submit_status == 'accepted' and readback_status == 'verified'
+            and persisted and persisted.get('a2_open') is False
+            and not str(persisted.get('block_ps') or '').strip()):
+        if any(record.get(key) != persisted.get(key) for key in preserved_fields):
+            reason_submit_status = 'skipped_record_changed'
+        else:
+            reason_payload = {key: persisted.get(key) for key in preserved_fields}
+            reason_payload.update(package_name=package_name, block_ps=reason,
+                                  user_name=str(user_name or 'rain').strip() or 'rain')
+            try:
+                response = http.post(submit_url, headers=headers, json=reason_payload,
+                                     timeout=max(10, min(int(timeout_seconds), 120)))
+                response.raise_for_status()
+                body = response.json()
+                reason_submit_status = ('accepted' if isinstance(body, dict)
+                                        and body.get('code') == 200 else 'rejected')
+            except requests.Timeout:
+                reason_submit_status = 'timeout'
+            except (requests.RequestException, ValueError):
+                reason_submit_status = 'unconfirmed'
+            # A cache success predating this edit cannot confirm the new reason.
+            cache_verified = False
+            cache_error_code = ''
+            cache_attempted = False
+            if reason_submit_status == 'accepted':
+                refresh_cache()
+            for attempt in range(1, attempts + 1):
+                try:
+                    current = _find_backend_package_record(
+                        http, list_url=list_url, headers=headers, query=query,
+                        timeout_seconds=timeout_seconds)
+                    readback_status = 'verified' if current is not None else 'not_found'
+                    if current is not None:
+                        persisted = current
+                except (requests.RequestException, ValueError):
+                    readback_status = 'unavailable'
+                if (readback_status == 'verified' and persisted.get('a2_open') is False
+                        and str(persisted.get('block_ps') or '').strip() == reason):
+                    break
+                if attempt < attempts and readback_delay_seconds > 0:
+                    sleep(readback_delay_seconds)
+
     a2_verified = bool(persisted and persisted.get('a2_open') is False)
     reason_verified = bool(persisted and str(persisted.get('block_ps') or '').strip() == reason)
     if not cache_attempted and (a2_verified or reason_verified):
@@ -2658,13 +2960,22 @@ def submit_precheck_blacklist_via_api(
         pending.append('cache_refresh')
     if not final_read_verified:
         pending.append('readback')
+    changed_parameters = [key for key in preserved_fields
+                          if persisted is not None and record.get(key) != persisted.get(key)]
+    if changed_parameters:
+        pending.append('parameter_state')
     progress = {
         'reason': reason, 'submit_status': submit_status,
+        'reason_submit_status': reason_submit_status,
         'a2_disable_verified': a2_verified, 'reason_verified': reason_verified,
         'cache_refresh_verified': cache_verified, 'cache_attempted': cache_attempted,
         'readback_status': readback_status, 'pending_steps': pending,
         'partial_applied': a2_verified or reason_verified,
+        'changed_preserved_fields': changed_parameters,
     }
+    if persisted and 'is_adapted' in record and 'is_adapted' in persisted:
+        progress['backend_completion_marker_changed'] = record['is_adapted'] != persisted['is_adapted']
+        progress['backend_completion_marker'] = persisted['is_adapted']
     message = '；'.join([
         'A2 已关闭（a2_open=false，回读确认）' if a2_verified else 'A2 关闭未确认',
         'Block 原因已回读确认' if reason_verified else 'Block 原因未保存或未回读确认',
@@ -2672,6 +2983,10 @@ def submit_precheck_blacklist_via_api(
     ])
     if not final_read_verified:
         message += '；最终回读未完成，已有确认来自最近一次成功读取'
+    if changed_parameters:
+        message += '；原有参数发生变化，需检查：' + '、'.join(changed_parameters)
+    if progress.get('backend_completion_marker_changed'):
+        message += '；后台保存理由同时更新了适配完成标记，此标记不代表广告回放通过'
     if not pending:
         return {**progress, 'ok': True, 'code': 'PRECHECK_BLACKLIST_SUBMITTED',
                 'partial_applied': False, 'message': message, 'backend_record': persisted}

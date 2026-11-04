@@ -52,6 +52,7 @@ def prioritize_loaded_candidates(ids, kind, platform, lines):
     import re
     from mediation_events import parse_mediation_event
     from max_log_events import parse_max_log_event, parse_unity_max_event
+    from replay_callbacks import parse_unified_callback
     owner = re.compile(r'^\d{2}-\d{2}\s+\S+\s+(\d+)\s+\d+\s+[VDIWEF]\s')
     anchors = [m[1] for line in lines if 'ZGSDK.AutoDetector:' in line and (m := owner.match(line))]
     if not anchors:
@@ -61,7 +62,7 @@ def prioritize_loaded_candidates(ids, kind, platform, lines):
         pid = owner.match(line)
         if not pid or pid[1] != anchors[-1]:
             continue
-        event = parse_mediation_event(line) or parse_max_log_event(line) or parse_unity_max_event(line)
+        event = parse_mediation_event(line) or parse_unified_callback(line) or parse_max_log_event(line) or parse_unity_max_event(line)
         if not event:
             continue
         event_platform = str(event.get('platform') or '').casefold().replace('_', '')

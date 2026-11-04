@@ -79,7 +79,7 @@ def test_unrelated_intent_extras_and_urls_cannot_claim_target_ownership():
     run, _ = fake_runner(logs)
     result = collect(run)
     assert result['system_events'] == []
-    assert result['reason_code'] == 'UNKNOWN'
+    assert result['reason_code'] == 'SYSTEM_DIALOG_FOREGROUND'
 
 
 @pytest.mark.parametrize('tag,message', [
@@ -188,6 +188,7 @@ def app():
     a._automation_stop_event = threading.Event()
     a._automation_report_event = Mock()
     a._automation_finish_report = Mock()
+    a._automation_comment_review = Mock()
     a._automation_set_status = Mock()
     a._automation_log = Mock()
     a._safe_after = lambda _delay, callback, *args: callback(*args)
@@ -225,6 +226,7 @@ def test_gui_offline_device_stops_without_business_comment_or_backend_write():
     a = app()
     a._automation_comment_failure = Mock()
     a._automation_submit_backend_sync = Mock()
+    a._automation_comment_review = Mock()
     with patch('gui.collect_launch_failure_diagnostics', return_value={
         'status': 'device_unavailable', 'device_code': 'ADB_OFFLINE'}):
         result = a._automation_enrich_launch_failure_sync(failure())
@@ -310,8 +312,9 @@ def test_batch_launch_diagnostics_reach_correct_failure_path_without_parameter_w
         a._automation_persist_detected_failure_fields_sync.assert_not_called()
         assert a._automation_stop_event.is_set()
     else:
-        assert '解析入口' in a._automation_comment_failure.call_args.args[1]
-        assert a._automation_comment_failure.call_args.args[0] == 'APP_LAUNCH_NOT_CONFIRMED'
+        a._automation_comment_failure.assert_not_called()
+        assert a._automation_comment_review.call_args.args[0] == 'APP_FOREGROUND_NOT_CONFIRMED'
+        assert '系统权限弹窗' in a._automation_comment_review.call_args.args[1]
         assert not a._automation_stop_event.is_set()
 
 
@@ -320,7 +323,7 @@ def test_early_command_failure_survives_as_structured_runtime_fields():
     run, _ = fake_runner()
     with patch('gui.collect_launch_failure_diagnostics', return_value=collect(run)):
         result = a._automation_failed_launch_fields_sync(RuntimeError('命令失败 (exit=1)：No activities found'))
-    assert result['_runtime_code'] == 'APP_LAUNCH_NOT_CONFIRMED'
+    assert result['_runtime_code'] == 'APP_FOREGROUND_NOT_CONFIRMED'
     assert result['_launch_diagnostics']['resolved_launchers']
     assert result['ok'] is False
 
@@ -337,3 +340,77 @@ def test_structured_report_keeps_diagnostics_when_uid_log_is_empty(tmp_path):
     bundle = decode_bundle(build_bundle(path, store.directory, client_id='a'*32, client_name='test'))
     assert bundle['report']['fields']['_launch_diagnostics']['resolved_launchers'] == [PACKAGE+'/.HomeActivity']
     assert bundle['log_status'] == 'missing'
+
+
+def test_force_stop_is_observed_fact_without_inventing_caller_source():
+    logs=entry('Force stopping '+PACKAGE+' appid=10001 user=0: from pid 3558',tag='ActivityManager')
+    run,_=fake_runner(logs)
+    result=collect(run)
+    assert result['reason_code']=='SYSTEM_FORCE_STOP'
+    assert result['forced_stop']['caller_pid']==3558
+    assert '来源未确认' in result['reason']
+    assert not result.get('tool_operation_match')
+    assert not result.get('crash_evidence',{}).get('crashed')
+
+
+def test_preparation_stop_cannot_explain_exit_after_a_new_start():
+    logs='\n'.join([
+        entry('Force stopping '+PACKAGE+' appid=10001 user=0: from pid 50',tag='ActivityManager',when=NOW-15),
+        entry('[0,42,10001,'+PACKAGE+',activity]',tag='am_proc_start',when=NOW-10),
+        entry('[0,42,'+PACKAGE+',0,0]',tag='am_proc_died',when=NOW-5),
+    ])
+    run,_=fake_runner(logs)
+    result=collect(run)
+    assert result['reason_code']=='PROCESS_EXIT_WITHOUT_CRASH'
+    assert not result.get('forced_stop')
+
+
+@pytest.mark.parametrize('tag,message',[
+    ('ActivityManager','Force stopping '+PACKAGE+'.other appid=10001 user=0: from pid 50'),
+    ('SomeSdk','Force stopping '+PACKAGE+' appid=10001 user=0: from pid 50'),
+    ('am_kill','[0,42,'+PACKAGE+':worker,50,stop '+PACKAGE+' due to from pid 50,0]'),
+    ('ActivityManager','Killing 42:'+PACKAGE+'/u0a1 (adj 50): low memory'),
+])
+def test_other_package_child_process_and_generic_kill_do_not_confirm_main_force_stop(tag,message):
+    run,_=fake_runner(entry(message,tag=tag))
+    assert collect(run)['reason_code']!='SYSTEM_FORCE_STOP'
+
+
+def test_crash_remains_authoritative_even_with_a_subsequent_cleanup_stop():
+    logs='\n'.join([
+        entry('[0,42,'+PACKAGE+',123,java.lang.RuntimeException,failed]',tag='am_crash',when=NOW-8),
+        entry('Force stopping '+PACKAGE+' appid=10001 user=0: from pid 50',tag='ActivityManager',when=NOW-5),
+    ])
+    run,_=fake_runner(logs)
+    result=collect(run)
+    assert result['reason_code']=='TARGET_CRASH_CONFIRMED'
+    assert result['crash_evidence']['crashed']
+
+
+def test_unverified_device_time_does_not_attribute_force_stop():
+    run,_=fake_runner(entry('Force stopping '+PACKAGE+' user=0: from pid 50',tag='ActivityManager'),clock_output='not a clock')
+    result=collect(run)
+    assert not result['time_verified'] and result['reason_code']!='SYSTEM_FORCE_STOP'
+
+
+def test_matching_tool_audit_is_labelled_as_time_association(monkeypatch):
+    import launch_diagnostics
+    match={'id':'audit-one','source':'gui.manual_force_stop','reason':'ADB按钮：强制停止',
+           'association':'time_window_only'}
+    lookup=Mock(return_value=match)
+    monkeypatch.setattr(launch_diagnostics,'recent_stop_match',lookup)
+    run,_=fake_runner(entry('Force stopping '+PACKAGE+' user=0: from pid 3558',tag='ActivityManager'))
+    result=collect(run)
+    assert result['reason_code']=='SYSTEM_FORCE_STOP'
+    assert result['tool_operation_match']==match
+    assert '时间关联，非调用身份确认' in result['reason']
+    assert 'gui.manual_force_stop' in format_launch_diagnostics(result)
+    lookup.assert_called_once_with(PACKAGE,'original-device',NOW-5,not_before=NOW-20)
+
+
+def test_later_force_stop_does_not_hide_specific_launch_command_failure():
+    logs=entry('Force stopping '+PACKAGE+' user=0: from pid 3558',tag='ActivityManager')
+    run,_=fake_runner(logs)
+    attempt=summarize_launch_attempt('Error type 3: Activity class does not exist',started_at=NOW-10,ended_at=NOW-9,error=True)
+    result=collect(run,attempts=[attempt])
+    assert result['reason_code']=='ACTIVITY_NOT_FOUND'

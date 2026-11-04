@@ -26,7 +26,7 @@ def test_aggregation_platform_from_fields_supports_backend_options(verdict, plat
     assert _aggregation_platform_from_fields({"最终判断": verdict}) == platform
 
 
-@pytest.mark.parametrize("reset_status", ["自动化失败", "待人工检查", "待处理", "第三方下载待确认", "", "包体闪退", "回放失败", "TradPlus暂不适配", "参数待确认", "AppLovin SDK Key为空，暂不适配"])
+@pytest.mark.parametrize("reset_status", ["准备下载", "下载中", "后台下载中", "补下载中", "待补下载", "下载已暂停", "自动化失败", "待人工检查", "待处理", "第三方下载待确认", "", "包体闪退", "回放失败", "TradPlus暂不适配", "参数待确认", "AppLovin SDK Key为空，暂不适配"])
 def test_reset_automation_failures_uses_fresh_status_and_keeps_business_outcomes(reset_status):
     from auto_asana.main import reset_automation_failed_tasks_for_date
     from dataclasses import replace

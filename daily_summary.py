@@ -54,8 +54,24 @@ REVIEW_AUTOMATION_CODES = frozenset({
     "INFERRED_REPLAY_UNVERIFIED",
     "MAX_INFERRED_REPLAY_UNVERIFIED",
     "REPLAY_ENVIRONMENT_REVIEW",
+    "DETECTION_SDK_ENVIRONMENT_REVIEW",
+    "DETECTION_LOG_INCOMPLETE", "DETECTION_SUPPLEMENT_FAILED",
+    "PRECHECK_TASK_EXCEPTION",
 })
 URL_RE = re.compile(r"https?://\S+")
+BACKEND_DETAIL_RE = re.compile(
+    r"^(?:后台(?:回读|原因|同步|状态)|包缓存|识别说明|证据指纹|关键崩溃日志|崩溃摘要)[：:]"
+)
+
+
+def _business_comment_text(text: str) -> str:
+    """Exclude diagnostic appendices from daily business decisions."""
+    lines = []
+    for line in str(text or "").splitlines():
+        if BACKEND_DETAIL_RE.match(line.strip()):
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 # These codes are already terminal after the automation retry policy has been
 # exhausted.  They must appear in the daily issue total even when an older
@@ -144,6 +160,11 @@ ISSUE_REASON_RULES = (
         "google_login",
         "需Google登录",
         re.compile(r"(?:Google|谷歌).{0,8}(?:登录|登陆|账号)|(?:登录|登陆).{0,8}(?:Google|谷歌)", re.I),
+    ),
+    (
+        "email_login",
+        "需要邮箱登录",
+        re.compile(r"(?:邮箱|电子邮件|email).{0,8}(?:登录|登陆|注册)", re.I),
     ),
     (
         "account_login",
@@ -256,7 +277,9 @@ def _has_explicit_blacklist_marker(text: str) -> bool:
 
 def concise_issue_reason(text: str, package_name: str = "") -> str:
     """Extract the user-facing terminal reason from a possibly structured comment."""
-    text = URL_RE.sub("", str(text or "")).strip()
+    text = URL_RE.sub("", _business_comment_text(text)).strip()
+    if "全网无包" in text:
+        return "全网无包，暂不适配"
     text = AUTOMATION_MARKER_RE.sub("", text)
     candidates = []
     for raw_line in text.splitlines():
@@ -390,7 +413,14 @@ def classify_task_comments(
     action_reason = ""
     action_package_name = ""
     for comment in comments:
-        text = comment.text
+        raw_text = comment.text
+        marker = AUTOMATION_CODE_RE.match(raw_text.strip())
+        if (marker and marker.group(1).upper().startswith("PRECHECK_BLACKLIST_")) or re.match(
+            r"^(?:加黑部分生效|加黑同步待确认|后台同步待确认)[，：:]", raw_text.strip()
+        ):
+            # A backend verification update cannot replace the business reason.
+            continue
+        text = _business_comment_text(raw_text)
         # The last action-specific conclusion of the day wins. This lets a
         # later successful manual retry supersede an earlier automation error,
         # and vice versa.
@@ -437,6 +467,10 @@ def classify_task_comments(
                     "INFERRED_REPLAY_UNVERIFIED": "聚合推断未验证，待人工复检",
                     "MAX_INFERRED_REPLAY_UNVERIFIED": "MAX推断未验证，待人工复检",
                     "REPLAY_ENVIRONMENT_REVIEW": "回放环境异常，待复检",
+                    "DETECTION_SDK_ENVIRONMENT_REVIEW": "广告SDK环境异常，待人工检查",
+                    "DETECTION_LOG_INCOMPLETE": "日志未采集完整，需重新检测",
+                    "DETECTION_SUPPLEMENT_FAILED": "设备参数补查失败，需重新检测",
+                    "PRECHECK_TASK_EXCEPTION": "预检程序异常，待人工检查",
                 }[code]
                 continue
             structured_reason = STRUCTURED_AUTOMATION_ISSUES.get(code)
@@ -456,7 +490,7 @@ def classify_task_comments(
         if _is_aggregation_issue(text):
             aggregation_state = (
                 "blacklist"
-                if _has_explicit_blacklist_marker(text)
+                if _has_explicit_blacklist_marker(text) and "全网无包" not in text
                 else "not_adapted"
             )
             aggregation_reason = concise_issue_reason(text, package_name)

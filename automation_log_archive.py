@@ -81,6 +81,7 @@ class RawLogArchive:
         self.last_data_at = None
         self.proc = None
         self._lines = deque()
+        self._prior_detector_lines = deque(maxlen=512)
         self._display_observations = DisplayObservations()
         self._tail_bytes = 0
         self._pending = b''
@@ -277,9 +278,20 @@ class RawLogArchive:
 
     def reset_detection_window(self):
         with self._lock:
+            # Keep a bounded comparison baseline, separate from normal parsing.
+            # It cannot become current fields without live revalidation.
+            if not hasattr(self, '_prior_detector_lines'):
+                self._prior_detector_lines = deque(maxlen=512)
+            self._prior_detector_lines.extend(line for line in self._lines
+                                              if 'ZGSDK.AutoDetector:' in line)
             self._lines.clear()
             self._tail_bytes = 0
             self._pending = b''
+
+    def reconciliation_lines(self):
+        """Previous detector evidence plus current raw lines, for final checks only."""
+        with self._lock:
+            return list(getattr(self, '_prior_detector_lines', ())) + list(self._lines)
 
     def detection_lines(self):
         with self._lock:
@@ -293,3 +305,8 @@ class RawLogArchive:
         """Frozen evidence, retained across detector-window resets for this task."""
         with self._lock:
             return self._display_observations.snapshot()
+
+    def replay_lines(self):
+        """Bounded tail including callbacks even if no detector footer exists."""
+        with self._lock:
+            return list(self._lines)

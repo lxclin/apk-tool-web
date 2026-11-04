@@ -21,6 +21,7 @@ def isolate_gui_settings(monkeypatch, tmp_path):
     client.stories.get_stories_for_task.return_value = []
     monkeypatch.setattr(gui, "build_asana_client", MagicMock(return_value=client))
     monkeypatch.setattr(gui, "ProcessWatch", MagicMock())
+    monkeypatch.setattr(gui, "force_stop_app", lambda _package: (True, '测试进程清理已确认'))
 
     original_load = gui.load_gui_settings
     original_save = gui.save_gui_settings
@@ -208,7 +209,7 @@ class TestResetAutomationFailuresButton:
         app._automation_submit_backend_sync.assert_not_called()
         app._automation_comment_failure.assert_not_called()
 
-    @pytest.mark.parametrize("reset_status", ["自动化失败", "待人工检查", "待处理", "第三方下载待确认"])
+    @pytest.mark.parametrize("reset_status", ["准备下载", "下载中", "后台下载中", "补下载中", "待补下载", "下载已暂停", "自动化失败", "待人工检查", "待处理", "第三方下载待确认"])
     def test_confirmed_reset_calls_service_without_starting_automation(self, reset_status):
         app = self._app()
         app.precheck_task_tree.item.return_value = (1, "com.failed", "", reset_status)
@@ -300,7 +301,7 @@ class TestResetAutomationFailuresButton:
         app._precheck_reset_failed_btn.configure.assert_called_with(state=tk.NORMAL)
         assert "网络异常" in app._precheck_asana_status.config.call_args.kwargs["text"]
 
-    @pytest.mark.parametrize("original_status", ["自动化失败", "第三方下载待确认"])
+    @pytest.mark.parametrize("original_status", ["准备下载", "下载中", "后台下载中", "补下载中", "待补下载", "下载已暂停", "自动化失败", "第三方下载待确认"])
     def test_reset_rows_survive_refresh_and_reenter_pending_queue(self, original_status):
         from gui import APKToolApp
         from auto_asana.main import AsanaPrecheckTask, reset_automation_failed_tasks_for_date
@@ -945,10 +946,10 @@ class TestAppInit:
                     "执行 zygote_build",
                     "获取应用 UID",
                     "检测应用位数",
-                    "清除缓存",
+                    "清除应用数据并停止",
                     "强制停止",
                     "打开应用",
-                    "清空 Play Store 缓存",
+                    "清除 Play Store 数据",
                     "修复 zygotehole 权限",
                     "取消当前游戏注入",
                 ]
@@ -2242,6 +2243,7 @@ class TestAutomationBatchActions:
         assert result is False
         app._automation_fill_asana_sync.assert_called_once_with(
             allow_missing_aggregation=True,
+            allow_unsupported_attribution=False,
             terminal_note=note,
         )
         app._automation_clear_inferred_backend_sync.assert_called_once_with(note=note)
@@ -2278,7 +2280,7 @@ class TestAutomationBatchActions:
 
         assert app._automation_complete_non_game_empty_detection_sync(note) is False
         app._automation_fill_asana_sync.assert_called_once_with(
-            allow_missing_aggregation=True, terminal_note=note)
+            allow_missing_aggregation=True, allow_unsupported_attribution=False, terminal_note=note)
         app._automation_clear_inferred_backend_sync.assert_called_once_with(note=note)
         if backend_ok:
             assert app._automation_task_outcome == "not_adapted"
@@ -2759,7 +2761,7 @@ class TestAutomationBatchActions:
                 "ok": True,
                 "最终判断": "MAX聚合",
                 "归因平台": "AppsFlyer",
-                "af_key": "af-key",
+                "af_key": "af-key-123",
                 "插屏聚合id": "inter-id",
             }
 
@@ -3230,6 +3232,7 @@ class TestAutomationBatchActions:
                 install.assert_called_once_with(
                     "com.pending.install",
                     on_progress=install.call_args.kwargs["on_progress"],
+                    cancelled=app._automation_stop_event.is_set,
                 )
                 assert app.precheck_task_tree.item(item_id, "values")[3] == "安装完成"
         finally:
@@ -3437,7 +3440,8 @@ class TestAutomationBatchActions:
 
                 item_id = app.precheck_task_tree.get_children()[0]
                 assert app.precheck_task_tree.item(item_id, "values")[3] == "启动正常"
-                run_batch.assert_called_once_with()
+                run_batch.assert_called_once_with(operation=app._batch_operation)
+                assert app._batch_operation.counts()["total"] == 1
                 assert "开始自动适配 1 个" in app._precheck_status.cget("text")
         finally:
             root.destroy()
@@ -4172,7 +4176,8 @@ class TestAutomationBatchActions:
                 assert mock_precheck.call_args[0] == (task.gp_link,)
                 item_id = app.precheck_task_tree.get_children()[0]
                 assert app.precheck_task_tree.item(item_id, "values")[3] == "启动正常"
-                run_batch.assert_called_once_with()
+                run_batch.assert_called_once_with(operation=app._batch_operation)
+                assert app._batch_operation.counts()["total"] == 1
         finally:
             root.destroy()
 
@@ -4575,7 +4580,8 @@ class TestAutomationBatchActions:
                      patch.object(app, "_automation_run_eligible_batch") as run_automation:
                     app._on_start_precheck_then_automation()
 
-                run_automation.assert_called_once_with()
+                run_automation.assert_called_once_with(operation=app._batch_operation)
+                assert app._batch_operation.counts()["total"] == 1
                 item_id = app.precheck_task_tree.get_children()[0]
                 assert app.precheck_task_tree.item(item_id, "values")[3] == "启动正常"
                 assert "批量预检完成，开始自动适配 1 个合格任务" in app._precheck_status.cget("text")
@@ -6270,6 +6276,8 @@ def test_batch_unverified_replay_defers_once_then_needs_review():
 @pytest.mark.parametrize('failure_code,verdict', [
     ('APP_RUNTIME_INJECTION_FAILED', 'AdMob聚合'),
     ('SDK_INITIALIZATION_NOT_READY', 'LevelPlay聚合'),
+    ('REPLAY_ACTIVITY_UNAVAILABLE', 'MAX聚合'),
+    ('APP_LAUNCH_ENTRY_REVIEW', 'AdMob聚合'),
 ])
 def test_gma_incompatibility_stops_rotation_and_enters_review_without_losing_fields(failure_code, verdict):
     import threading
@@ -6357,3 +6365,119 @@ def test_replay_review_records_nonfailure_outcome():
         "item-1", "广告未触发待验证"
     )
     assert add_comment.call_args.args[2] == "REPLAY_NOT_TRIGGERED"
+
+
+def test_precheck_queue_hint_tracks_live_tasks_and_completion_with_real_widgets():
+    from gui import APKToolApp
+    from auto_asana.main import AsanaPrecheckTask
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        with patch.object(root, 'mainloop'):
+            app = APKToolApp(root)
+        tasks = [AsanaPrecheckTask(gid=f'live-hint-{n}', name=p, package_name=p,
+                 up2_appid='', gp_link='') for n, p in enumerate(('com.translator', 'com.goguru'))]
+        app._render_today_asana_tasks({'section_name': '10.28执行', 'tasks': tasks})
+        queue = list(zip(app.precheck_task_tree.get_children(), tasks))
+        for (row, _), status in zip(queue, ('启动正常', '安装完成')):
+            app._set_precheck_task_status(row, status)
+        operation = app._batch_progress_begin(queue)
+        app._batch_render_precheck_status(operation, force=True)
+        app._automation_running = True
+        operation.record(tasks[0], '', '适配中')
+        app._automation_update_batch_progress()
+        assert '适配中：com.translator' in app._precheck_status.cget('text')
+        assert '等待适配：com.goguru' in app._precheck_status.cget('text')
+        operation.record(tasks[0], 'succeeded', '适配已结束')
+        operation.record(tasks[1], '', '适配中')
+        app._automation_update_batch_progress()
+        assert app._precheck_status.cget('text') == '适配中：com.goguru'
+        operation.record(tasks[1], 'needs_review', '适配已结束')
+        app._automation_running = False
+        app._automation_update_batch_progress()
+        assert app._precheck_status.cget('text') == '本批处理已结束：2/2'
+        assert '已完成 2/2' in app.automation_batch_progress_text_var.get()
+    finally:
+        root.destroy()
+
+
+def test_twelve_package_combined_operation_keeps_results_across_two_real_child_workers():
+    from gui import APKToolApp
+    from auto_asana.main import AsanaPrecheckTask
+    root = tk.Tk()
+    try:
+        with patch.object(root, 'mainloop'):
+            app = APKToolApp(root)
+        tasks = [AsanaPrecheckTask(gid=f'aggregate-{n}', name=f'app{n}',
+                 package_name=f'com.aggregate.app{n}', up2_appid='', gp_link='') for n in range(12)]
+        app._render_today_asana_tasks({'section_name':'10.23执行','tasks':tasks})
+        queue = list(zip(app.precheck_task_tree.get_children(), tasks))
+        operation = app._batch_progress_begin(queue)
+        operation.precheck(tasks[0], {'code':'HAS_ADS','launch_result':{'code':'APP_CRASHED'}})
+
+        def process():
+            app._automation_task_outcome = 'needs_review'
+            app._automation_last_result_code = 'REPLAY_UNVERIFIED'
+            return False
+
+        with patch('gui.threading.Thread', ImmediateThread), \
+             patch.object(app, '_automation_task_blacklist_guard_sync', return_value=True), \
+             patch.object(app, '_automation_process_current_task_sync', side_effect=process), \
+             patch.object(app, '_automation_prepare_g99_task_sync', return_value=True), \
+             patch.object(app, '_automation_cleanup_current_app_sync'), \
+             patch.object(app, '_automation_finish_checkpoint_task'):
+            app._automation_start_batch_queue(queue[1:6], start_index=0, resume_stage='queued', operation=operation)
+            assert '已完成 6/12' in app.automation_batch_progress_text_var.get()
+            app._automation_start_batch_queue(queue[6:], start_index=0, resume_stage='queued', operation=operation)
+            assert '已完成 12/12（100%）' in app.automation_batch_progress_text_var.get()
+            assert '包体闪退 1' in app.automation_batch_progress_text_var.get()
+            assert '待人工检查 11' in app.automation_batch_progress_text_var.get()
+            assert '当前子队列：6/6' in app.automation_batch_stage_var.get()
+            # An explicit subsequent batch starts a separate operation.
+            app._automation_start_batch_queue(queue[:1], start_index=0, resume_stage='queued')
+            assert app._batch_operation is not operation
+            assert app._batch_operation.counts()['total'] == 1
+            assert operation.counts()['completed'] == 12
+    finally:
+        root.destroy()
+
+
+def test_reset_two_background_download_rows_clears_watch_and_requeues_both():
+    from gui import APKToolApp
+    from auto_asana.main import AsanaPrecheckTask, reset_automation_failed_tasks_for_date
+    from datetime import datetime
+    root=tk.Tk()
+    try:
+        with patch.object(root,'mainloop'):
+            app=APKToolApp(root)
+        day=datetime.now().date()
+        section=f'{day.month}.{day.day}执行'
+        tasks=[AsanaPrecheckTask(gid=f'pending-{n}',name=p,package_name=p,up2_appid='',gp_link='')
+               for n,p in enumerate(['com.application.zomato','com.naviapp'])]
+        app._render_today_asana_tasks({'section_name':section,'tasks':tasks})
+        entries=[]
+        for row,t in zip(app.precheck_task_tree.get_children(),tasks):
+            app._set_precheck_task_status(row,'后台下载中')
+            entries.append((row,t,{'package_name':t.package_name,'code':'HAS_ADS',
+                                  'install_result':{'code':'DOWNLOAD_STARTED'}}))
+        with patch.object(app,'_ensure_background_install_watcher'):
+            app._enqueue_background_install_watch(entries,asana_pat='test',launch_check=False,
+                 launch_observation=20,auto_adapt=True)
+        old_entries=list(app._background_install_watch_entries.values())
+        snapshot={'section_name':section,'tasks':tasks}
+        with patch('gui.threading.Thread',ImmediateThread), \
+             patch('gui.messagebox.askyesno',return_value=True), \
+             patch('auto_asana.main.get_asana_tasks_for_date',return_value=snapshot):
+            assert app._on_reset_automation_failed_tasks()
+        assert app._background_install_watch_count()==0
+        assert not app._background_install_resetting_gids
+        assert {t.gid for _,t in app._precheck_batch_queue_from_selection(ignore_selection=True)[0]}=={t.gid for t in tasks}
+        assert all(app.precheck_task_tree.item(row,'values')[3]=='待处理'
+                   for row in app.precheck_task_tree.get_children())
+        # A completion already queued before reset cannot put the row back.
+        for entry in old_entries:
+            app._apply_background_install_completion(entry,{'code':'HAS_ADS','install_result':{'code':'INSTALLED','ok':True}})
+        assert all(app.precheck_task_tree.item(row,'values')[3]=='待处理'
+                   for row in app.precheck_task_tree.get_children())
+    finally:
+        root.destroy()

@@ -226,6 +226,25 @@ def _contains_any(text: str, patterns: Iterable[str]) -> bool:
     return any(str(pattern).casefold() in lowered for pattern in patterns)
 
 
+def _anr_event(text: str, package_name: str) -> bool:
+    """Require a system ANR event naming its subject, not a path substring."""
+    target = re.escape(package_name) + r'(?::[\w.]+)?(?![\w.])'
+    for line in (text or '').splitlines():
+        _, tag, message = _log_entry(line)
+        if tag == 'am_anr' and re.match(r'\[\s*\d+\s*,\s*\d+\s*,\s*' + target + r'\s*,', message):
+            return True
+        if tag not in {'', 'ActivityManager', 'ActivityTaskManager', 'WindowManager', 'InputDispatcher', 'ANRManager'}:
+            continue
+        if re.search(r'\bANR in\s+' + target + r'(?:\s|\(|$)', message, re.I):
+            return True
+        if re.search(r'\bApplication Not Responding:\s*' + target, message, re.I):
+            return True
+        if (re.search(r'\b' + target, message)
+                and re.search(r'\b(?:input dispatching timed out|not responding)\b', message, re.I)):
+            return True
+    return False
+
+
 def _target_markers(text: str, package_name: str) -> bool:
     package_pattern = re.escape(package_name) + r"(?::[\w.]+)?(?![\w.])"
     target_line = re.compile(
@@ -237,12 +256,11 @@ def _target_markers(text: str, package_name: str) -> bool:
         rf"(?:Failure starting process|Force stopping)[^\n]*\b{package_pattern}\b|"
         rf"Package\s+{package_pattern}\s+is currently frozen|"
         rf"(?=[^\n]*\b{package_pattern}\b)[^\n]*"
-        rf"(?:ANR|not responding|input dispatching timed out)|"
-        rf"(?=[^\n]*\b{package_pattern}\b)[^\n]*"
         rf"has died:\s*(?:cch|cached|empty)",
         re.IGNORECASE,
     )
-    return any(target_line.search(line) for line in (text or "").splitlines())
+    return (_anr_event(text, package_name)
+            or any(target_line.search(line) for line in (text or "").splitlines()))
 
 
 def _log_entry(line: str) -> tuple[str, str, str]:
@@ -517,6 +535,7 @@ def _classify_crash_scope(scope: str, package_name: str, *, rules=None) -> dict:
     )
     matched = next((rule for rule in ordered_rules
                     if (rule.get("kind") != "crash" or java_authoritative or native_authoritative)
+                    and (rule.get('kind') != 'anr' or _anr_event(scope, package_name))
                     and _rule_matches(rule, scope)), None)
 
     if matched is None and native_authoritative:

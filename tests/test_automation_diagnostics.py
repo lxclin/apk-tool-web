@@ -6,7 +6,66 @@ from automation_diagnostics import (
     field_snapshot,
     render_text,
     replay_snapshot,
+    package_attempt_histories,
 )
+
+
+def test_history_retains_crash_before_permission_blocker_on_same_device():
+    first = _report('com.demo', 'failed', 'APP_CRASHED', 1,
+        fields={'_launch_diagnostics': {'device_serial': 'device-A',
+                'crash_evidence': {'crashed': True, 'rule_id': 'NATIVE_SIGNAL'}}})
+    second = _report('com.demo', 'needs_review', 'APP_FOREGROUND_NOT_CONFIRMED', 2,
+        fields={'_foreground_review_required': {'status': 'other_foreground'}},
+        events=[{'stage':'raw_log_archive_started','data':{'details':{'device_serial':'device-A'}}}])
+    first['loaded_rules_version']='old-loaded'; second['loaded_rules_version']='new-loaded'
+    rows=package_attempt_histories([second,first])
+    assert len(rows)==1 and rows[0]['observations_changed'] and rows[0]['crash_recorded_in_history']
+    assert [a['loaded_rules_version'] for a in rows[0]['attempts']]==['old-loaded','new-loaded']
+    assert rows[0]['attempts'][-1]['foreground_review']
+    assert not rows[0]['attempts'][-1]['crash_recorded']
+    assert '历史记录过崩溃是' in render_text(analyze_reports([second,first]))
+
+
+def test_unknown_mixed_and_other_device_attempts_are_never_merged():
+    reports=[_report('com.demo','needs_review','REVIEW',i) for i in range(6)]
+    reports[2]['device_serial']='device-A'
+    reports[3]['device_serial']='device-B'
+    reports[4]['device_serial']='device-A'
+    reports[4]['fields']={'_launch_diagnostics':{'device_serial':'device-B'}}
+    reports[5]['device_serial']='device-A'
+    rows=package_attempt_histories(reports)
+    assert len(rows)==5
+    assert sorted(len(r['attempts']) for r in rows)==[1,1,1,1,2]
+    assert len([r for r in rows if r['device_identity']=='unknown'])==2
+    assert len([r for r in rows if r['device_identity']=='conflicting'])==1
+
+
+def test_incidental_anr_rule_without_confirmed_crash_does_not_create_crash_history():
+    report=_report('com.demo','failed','APP_LAUNCH_NOT_CONFIRMED',1,
+        fields={'_launch_diagnostics':{'device_serial':'device-A','crash_evidence':{
+            'crashed':False,'rule_id':'ANR','summary':'private log with secret-id'}}})
+    rows=package_attempt_histories([report])
+    assert not rows[0]['crash_recorded_in_history']
+    assert 'private log' not in str(rows) and 'secret-id' not in str(rows)
+
+
+def test_close_service_error_is_reported_independently_of_replay_success():
+    events=[{'stage':'replay_attempt','data':{'details':{'close_service_diagnostics':[{
+        'pid':'1234','ad_type':'interstitial','http_statuses':[500],'error_count':3,
+        'source':'close_coordinate_http_response_during_complete_display'}]}}}]
+    result=analyze_reports([_report('com.demo','success','AGGREGATION_REPLAY_PARTIAL_SUCCESS',1,events=events)])
+    assert result['latest_local_statuses']=={'success':1}
+    assert [f['code'] for f in result['findings']]==['CLOSE_COORDINATE_SERVICE_ERROR']
+
+
+def test_unverified_http_codes_do_not_invent_close_service_failure():
+    for row in [
+        {'http_statuses':[400],'error_count':3,'source':'close_coordinate_http_response_during_complete_display'},
+        {'http_statuses':[500],'error_count':0,'source':'close_coordinate_http_response_during_complete_display'},
+        {'http_statuses':[500],'error_count':3,'source':'unverified_log_substring'},
+    ]:
+        events=[{'stage':'replay_attempt','data':{'details':{'close_service_diagnostics':[row]}}}]
+        assert not analyze_reports([_report('com.demo','failed','REPLAY_NOT_TRIGGERED',1,events=events)])['findings']
 
 
 def _report(package, status, code, minute, *, fields=None, events=None):
@@ -152,3 +211,21 @@ def test_gui_diagnostics_button_reads_local_reports_only():
     message = app._automation_log.call_args.args[0]
     assert "自动适配异常诊断" in message
     assert "仅基于本地自动执行报告" in message
+
+
+def test_replay_snapshot_keeps_module_attribution_without_raw_ids():
+    snap = replay_snapshot({
+        'ok': False, 'code': 'REPLAY_TIMEOUT', 'elapsed_seconds': 70.5,
+        'admob_module_attribution': {
+            'pid': '2833', 'module_path': '/data/user_de/0/x/dl-AdsFoo.apk',
+            'module_load_failed': True, 'suspected_isolation': True,
+            'trial_executed': False, 'summary': '疑似 AdMob 模块隔离',
+            'target_failures': [{'ad_type': 'interstitial',
+                                 'ad_unit_id': 'ca-app-pub-1/2', 'error_code': '3'}],
+        },
+    }, round_number=1)
+    attribution = snap['admob_module_attribution']
+    assert attribution == {'pid': '2833', 'suspected_isolation': True,
+                           'module_load_failed': True, 'trial_executed': False,
+                           'error_codes': ['3']}
+    assert 'ca-app-pub' not in str(snap) and 'dl-Ads' not in str(snap)

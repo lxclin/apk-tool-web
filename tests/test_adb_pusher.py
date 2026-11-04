@@ -1985,7 +1985,7 @@ class TestAdbCommandBuilders:
             ok, msg = clear_app_cache("com.example.app")
 
         assert ok is True
-        assert msg == "缓存清除成功"
+        assert msg == "应用数据清除成功（含缓存，应用已停止）"
         assert mock_run.call_args_list == [
             call(["shell", "am", "force-stop", "com.example.app"], timeout=5),
             call(

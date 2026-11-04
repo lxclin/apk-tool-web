@@ -167,10 +167,12 @@ _PRECHECK_CODE_STATUSES = {
     "G99_APP_CRASHED": "包体闪退",
     "APP_EXITED": "启动待复检",
     "LAUNCH_FAILED": "启动失败",
+    "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
     "UNKNOWN": "待人工检查",
 }
 
 _AUTOMATION_CODE_STATUSES = {
+    "ALL_NETWORK_NO_PACKAGE": "全网无包",
     "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
     "ASANA_BLACKLIST_CHECK_FAILED": "加黑状态待核验",
     "THIRD_PARTY_CHECK_FAILED": "第三方下载待确认",
@@ -192,6 +194,7 @@ _AUTOMATION_CODE_STATUSES = {
     "LOGCAT_ENDED": "回放环境待复检",
     "APP_RUNTIME_INJECTION_FAILED": "回放环境待复检",
     "SDK_INITIALIZATION_NOT_READY": "初始化待复检",
+    "DETECTION_SDK_ENVIRONMENT_REVIEW": "SDK环境待复检",
     "ADMOB_MODULE_ISOLATION": "回放环境待复检",
     "ADMOB_MODULE_LOAD_FAILED": "回放环境待复检",
     "ADMOB_COMPAT_RESTORE_FAILED": "回放环境待复检",
@@ -239,10 +242,12 @@ _AUTOMATION_CODE_STATUSES = {
     "APP_EXITED_DURING_AUTOMATION": "启动待复检",
     "APP_LAUNCH_NOT_CONFIRMED": "启动失败",
     "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
+    "PRECHECK_TASK_EXCEPTION": "自动化检测异常",
     "DETECTION_STAGE_TIMEOUT": "检测超时待复检",
     "INJECTION_NETWORK_REVIEW": "注入网络异常待复检",
     "APP_LAUNCH_ENTRY_REVIEW": "启动入口待复检",
-    "DETECTION_LOG_INCOMPLETE": "日志采集待复检",
+    "DETECTION_LOG_INCOMPLETE": "日志采集异常",
+    "DETECTION_SUPPLEMENT_FAILED": "参数补查失败",
     "APP_LICENSE_CHECK_FAILED": "启动待复检",
     "NETWORK_BLOCKING_DIALOG": "网络异常，暂不适配",
     "AUTOMATION_FAILED": "自动化失败",
@@ -259,6 +264,39 @@ def _non_game_empty_status(text: str) -> str:
     return "非游戏参数为空"
 
 
+def _without_no_package_blacklist_sync(stories):
+    """Ignore historical blacklist sync side effects of a no-package decision.
+
+    Keep real business decisions and operator blacklists; this changes local
+    reconstruction only, never edits comments or restores backend switches.
+    """
+    ordered = sorted(enumerate(stories or []),
+                     key=lambda item: (str(item[1].get("created_at") or ""), item[0]))
+    no_package = False
+    kept = []
+    for _, story in ordered:
+        if (story.get("resource_subtype") not in {None, "", "comment_added"}
+                or story.get("type") not in {None, "", "comment", "system"}):
+            kept.append(story)
+            continue
+        text = str(story.get("text") or "")
+        precheck = _PRECHECK_COMMENT_CODE_RE.search(text)
+        automation = _AUTOMATION_COMMENT_CODE_RE.search(text)
+        if precheck:
+            no_package = precheck[1].upper() == "ALL_NETWORK_NO_PACKAGE"
+        elif automation:
+            code = automation[1].upper()
+            if code.startswith("PRECHECK_BLACKLIST_") and no_package:
+                continue
+            if not code.startswith("PRECHECK_BLACKLIST_"):
+                no_package = code == "ALL_NETWORK_NO_PACKAGE"
+        elif ("加黑" in text or "黑名单" in text) and not re.search(
+                r"(?:不|未|无需|不能|不要|避免).{0,6}加黑", text):
+            no_package = False
+        kept.append(story)
+    return kept
+
+
 def _classify_precheck_workflow_status_compact(
     stories: list[dict[str, Any]],
 ) -> tuple[str, bool]:
@@ -268,6 +306,7 @@ def _classify_precheck_workflow_status_compact(
     can still select and run one task manually, but repeated list refreshes and
     batch runs must not turn a known issue back into an unprocessed task.
     """
+    stories = _without_no_package_blacklist_sync(stories)
     ordered = sorted(
         enumerate(stories or []),
         key=lambda item: (str(item[1].get("created_at") or ""), item[0]),
@@ -401,6 +440,7 @@ def classify_precheck_workflow_stages(
     stories: list[dict[str, Any]],
 ) -> WorkflowStageStatuses:
     """Reconstruct every workflow stage without allowing cross-stage overwrite."""
+    stories = _without_no_package_blacklist_sync(stories)
     workflow_status, terminal = _classify_precheck_workflow_status_compact(stories)
     precheck_status = ""
     aggregation_detection_status = ""
@@ -439,6 +479,10 @@ def classify_precheck_workflow_stages(
         automation_match = _AUTOMATION_COMMENT_CODE_RE.search(text)
         if automation_match:
             code = automation_match.group(1).upper()
+            if code == "ALL_NETWORK_NO_PACKAGE":
+                precheck_status = "全网无包"
+                final_business_status = "全网无包"
+                continue
             if code == "RECHECK_REQUESTED":
                 precheck_status = ""
                 aggregation_detection_status = ""
@@ -589,8 +633,11 @@ def classify_precheck_workflow_stages(
                 "APP_EXITED_DURING_AUTOMATION",
                 "APP_LAUNCH_NOT_CONFIRMED",
                 "APP_FOREGROUND_NOT_CONFIRMED",
+                "PRECHECK_TASK_EXCEPTION",
                 "DETECTION_STAGE_TIMEOUT",
+                "DETECTION_SDK_ENVIRONMENT_REVIEW",
                 "DETECTION_LOG_INCOMPLETE",
+                "DETECTION_SUPPLEMENT_FAILED",
                 "INJECTION_NETWORK_REVIEW",
                 "APP_LAUNCH_ENTRY_REVIEW",
                 "APP_LICENSE_CHECK_FAILED",
@@ -1410,37 +1457,45 @@ def plan_automation_outcome_sheet_updates(
     )
     if aggregation_status_col is None:
         return []
-    matched_row = next(
-        (
-            (index + 1, row)
-            for index, row in enumerate(sheet_data)
-            if index > header_row
-            and str(row[package_col] if package_col < len(row) else "").strip()
-            == str(package_name).strip()
-        ),
-        None,
-    )
-    if matched_row is None:
-        return []
-    row_number, row = matched_row
-    owner = str(
-        row[aggregation_owner_col] if aggregation_owner_col < len(row) else ""
-    ).strip().casefold()
-    if owner != str(allowed_assignee or "rain").strip().casefold():
-        return []
-
     def first_column(label: str, *, start: int = 0) -> int | None:
         return next(
             (index for index in range(start, len(headers)) if headers[index] == label),
             None,
         )
 
+    completed_col = first_column("完成时间", start=aggregation_status_col + 1)
+    target_date = generate_target_dates(today)[0]
+    matches = [
+        (index + 1, row)
+        for index, row in enumerate(sheet_data)
+        if index > header_row
+        and str(row[package_col] if package_col < len(row) else "").strip()
+        == str(package_name).strip()
+        and str(row[aggregation_owner_col] if aggregation_owner_col < len(row) else "").strip().casefold()
+        == str(allowed_assignee or "rain").strip().casefold()
+    ]
+    dated = [
+        entry for entry in matches
+        if completed_col is not None and completed_col < len(entry[1])
+        and str(entry[1][completed_col]).strip() == target_date
+    ]
+    if len(dated) == 1:
+        row_number, row = dated[0]
+    elif not dated and len(matches) == 1 and (
+        completed_col is None or completed_col >= len(matches[0][1])
+        or not str(matches[0][1][completed_col]).strip()
+    ):
+        # Retain legacy single undated rows, but never choose a historical
+        # dated record or guess between duplicate entries for today's run.
+        row_number, row = matches[0]
+    else:
+        return []
+
     values: dict[int, str] = {
         aggregation_status_col: "已适配" if outcome == "success" else "暂不适配",
     }
-    completed_col = first_column("完成时间", start=aggregation_status_col + 1)
     if completed_col is not None:
-        values[completed_col] = generate_target_dates(today)[0]
+        values[completed_col] = target_date
     platform_col = first_column("聚合")
     attribution_col = first_column("归因")
     ad_status_col = first_column("广告是否正常")
@@ -2146,7 +2201,7 @@ def build_precheck_asana_comment(result: dict) -> str:
     if package_name:
         lines.append(f"包名：{package_name}")
     backend = result.get("backend_blacklist") or {}
-    if code in {"IAP_ONLY", "JAPANESE_PACKAGE", "ALL_NETWORK_NO_PACKAGE"} and backend:
+    if code in {"IAP_ONLY", "JAPANESE_PACKAGE"} and backend:
         if backend.get('a2_disable_verified') is True:
             lines.append('后台回读：A2 已关闭（a2_open=false）')
         if 'reason_verified' in backend:
@@ -2170,11 +2225,13 @@ def build_precheck_asana_comment(result: dict) -> str:
 
 
 RESETTABLE_PRECHECK_STATUSES = frozenset({
+    "准备下载", "下载中", "后台下载中", "补下载中", "待补下载", "下载已暂停",
     "Google登录待人工确认",
     "登录入口待复检",
     "自动化失败", "待人工检查", "待人工", "待处理", "第三方下载待确认", "加黑状态待核验",
     "APKCombo有包", "APKCombo待确认", "APKPure待确认",
-    "包体闪退", "启动失败", "启动待复检", "前台状态待复检", "自动化检测异常", "检测超时待复检", "日志采集待复检", "注入网络异常待复检", "安装失败", "回放失败",
+    "日志采集异常", "参数补查失败",
+    "包体闪退", "启动失败", "启动待复检", "前台状态待复检", "自动化检测异常", "检测超时待复检", "日志采集待复检", "SDK环境待复检", "注入网络异常待复检", "安装失败", "回放失败",
     "参数待确认", "聚合id识别为空", "聚合类型识别为空", "非游戏参数为空",
     "af_key为空", "AppLovin SDK Key为空，暂不适配",
     "后台提交失败", "后台回读待确认", "缓存清除失败",
@@ -2240,12 +2297,22 @@ def add_precheck_comment_once(client, task_gid: str, result: dict) -> bool:
     marker = comment.splitlines()[0]
     stories = client.stories.get_stories_for_task(
         task_gid,
-        opt_fields=["text", "resource_subtype", "type"],
+        opt_fields=["text", "resource_subtype", "type", "created_at"],
     )
+    # A reset starts a new detection round; old identical evidence must not
+    # suppress the new outcome and leave Asana stuck at RECHECK_REQUESTED.
+    ordered = sorted(enumerate(stories or []),
+                     key=lambda item: (str(item[1].get('created_at') or ''), item[0]))
+    current_run = []
+    for _index, story in ordered:
+        if '【APK Tool 自动化适配：RECHECK_REQUESTED】' in str(story.get('text') or ''):
+            current_run.clear()
+        else:
+            current_run.append(story)
     has_previous_precheck = False
     current_fingerprint = str(result.get("evidence_fingerprint") or "").strip()
     fingerprint_re = re.compile(r"证据指纹：([0-9a-f]{16})", re.IGNORECASE)
-    for story in stories:
+    for story in current_run:
         text = str(story.get("text") or "")
         if marker in text:
             # The meaning of NO_ADS_OR_IAP changed: old comments incorrectly

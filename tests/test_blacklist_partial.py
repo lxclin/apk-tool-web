@@ -28,6 +28,11 @@ def run(echo=None, records=None, cache=None):
     session=Mock()
     seq=[listed(BEFORE),response(echo if echo is not None else {'code':200,'data':AFTER})]
     seq.extend(x if isinstance(x,Exception) else listed(x) for x in records)
+    if (isinstance(records[-1], dict) and records[-1].get('a2_open') is False
+            and not records[-1].get('block_ps')):
+        # Legacy partial-backend fixture: even the bounded edit-form repair
+        # is rejected. A2 remains applied; the business result stays partial.
+        seq.extend([response({'code':400}), *[listed(records[-1]) for _ in records]])
     session.post.side_effect=seq
     session.get.side_effect=cache if isinstance(cache,Exception) else None
     session.get.return_value=cache or response({'code':200,'message':'success'})
@@ -55,7 +60,8 @@ def test_actual_a2_disabled_reason_missing_is_partial_not_total_rejection():
     payload=s.post.call_args_list[1].kwargs['json']
     for key in ['ps','af_key','aggr_platform','aggr_chaping_id','aggr_jilishipin_id']:
         assert payload[key]==BEFORE[key]
-    assert len([c for c in s.post.call_args_list if c.args[0].endswith('/s10_package_info')])==1
+    assert len([c for c in s.post.call_args_list if c.args[0].endswith('/s10_package_info')])==2
+    assert 'a2_open' not in s.post.call_args_list[3].kwargs['json']
 
 
 @pytest.mark.parametrize('failure',[requests.Timeout(),requests.ConnectionError(),response({'code':500}),response({'code':200,'message':'failed'})])
@@ -122,10 +128,10 @@ def test_gui_partial_result_preserves_business_code_and_finishes_as_review():
     a._automation_asana_client=lambda:Mock();a._automation_comment_review=Mock()
     a._automation_comment_business_outcome=Mock()
     backend,_=run(records=[{**AFTER,'block_ps':None}])
-    result={'code':'ALL_NETWORK_NO_PACKAGE','package_name':PKG,'detail':'全网无包，暂不适配','backend_blacklist':backend}
+    result={'code':'IAP_ONLY','package_name':PKG,'detail':'应用内购，无广告，加黑','backend_blacklist':backend}
     with patch('gui.add_precheck_comment_once') as comment:
         assert a._automation_complete_precheck_backend_review_sync(result)
-    assert a._automation_fields['_precheck_business_code']=='ALL_NETWORK_NO_PACKAGE'
+    assert a._automation_fields['_precheck_business_code']=='IAP_ONLY'
     assert a._automation_fields['_backend_blacklist_verification']['a2_disable_verified'] is True
     comment.assert_called_once()
     assert a._automation_comment_review.call_args.args[0]=='PRECHECK_BLACKLIST_PARTIAL'
@@ -139,7 +145,7 @@ def test_gui_complete_or_no_backend_result_needs_no_extra_review(backend):
     assert not a._automation_complete_precheck_backend_review_sync({'backend_blacklist':backend})
 
 
-def test_g99_no_package_with_partial_backend_does_not_finish_as_clean_skip():
+def test_g99_no_package_ignores_legacy_blacklist_sync_for_business_outcome():
     from gui import APKToolApp
     a=object.__new__(APKToolApp)
     a._precheck_task_is_blacklisted=Mock(return_value=False)
@@ -153,9 +159,8 @@ def test_g99_no_package_with_partial_backend_does_not_finish_as_clean_skip():
     a._download_third_party_package=Mock(return_value={'ok':False,'code':'THIRD_PARTY_NOT_FOUND'})
     with patch('gui.is_package_installed',return_value=False),patch('gui.add_precheck_comment_once'):
         assert a._automation_prepare_g99_task_sync('row',SimpleNamespace(package_name=PKG),{'is_g99':True}) is False
-    assert a._automation_comment_review.call_args.args[0]=='PRECHECK_BLACKLIST_PARTIAL'
-    assert a._automation_fields['_precheck_business_code']=='ALL_NETWORK_NO_PACKAGE'
-    a._automation_comment_business_outcome.assert_not_called()
+    a._automation_comment_review.assert_not_called()
+    assert a._automation_comment_business_outcome.call_args.args[0]=='ALL_NETWORK_NO_PACKAGE'
 
 
 def test_structured_report_retains_business_and_backend_step_results():

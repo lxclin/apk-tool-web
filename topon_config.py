@@ -147,6 +147,7 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
     """Bound all device reads to eight seconds and a uniquely matched UID."""
     if not should_probe_topon_config(fields):
         return fields
+    fields.pop("_topon_config_scope", None)
     verdict = str(fields.get("最终判断") or "")
     recovering = not any(name in verdict.casefold() for name in ("topon", "anythink"))
     if recovering:
@@ -183,9 +184,14 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
         def read(relative, limit=MAX_BYTES):
             nonlocal mode
             path = base + relative
-            modes = [mode] if mode else ["run-as", "su-c", "su-0"]
+            # Some inspection ROMs run adbd as root but ship no su binary.
+            # A bounded direct read also works when the current shell already
+            # has access; never change device privileges to obtain access.
+            modes = [mode] if mode else ["direct", "run-as", "su-c", "su-0"]
             for candidate in modes:
-                if candidate == "run-as":
+                if candidate == "direct":
+                    args = ["exec-out", "head", "-c", str(limit), path]
+                elif candidate == "run-as":
                     if int(uid) >= 100000:
                         continue
                     args = ["exec-out", "run-as", package, "head", "-c", str(limit), path]
@@ -204,7 +210,10 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
             return b""
         # Prefer the layout identified in the current target APK/logs. Never
         # combine a database from one SDK family with another family's index.
-        families = ("secmtp", "thinkup") if fields.get("_topon_sdk_candidate") else ("thinkup", "secmtp")
+        preferred = fields.get("_topon_sdk_family")
+        if preferred not in {"thinkup", "secmtp"}:
+            preferred = "secmtp" if fields.get("_topon_sdk_candidate") else "thinkup"
+        families = (preferred, "thinkup" if preferred == "secmtp" else "secmtp")
         database = b""
         family = ""
         for candidate in families:
@@ -214,6 +223,10 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
                 break
         if not database:
             raise ValueError("TopOn 数据库不可读或不存在")
+        fields["_topon_config_read_mode"] = mode
+        apps = topon_database_scope(database)
+        if len(apps) == 1:
+            fields['_topon_config_scope'] = dict(package=package, uid=str(uid), app_id=next(iter(apps)))
         if recovering:
             apps = topon_database_scope(database)
             if not apps:

@@ -155,7 +155,7 @@ def test_dynamic_configuration_still_refreshes_and_records_step_timings(monkeypa
     first = adb_pusher.extract_logcat_fields(uid='10001', supplement_session=session)
     second = adb_pusher.extract_logcat_fields(uid='10001', supplement_session=session)
     assert first['插屏聚合id'] == 'fresh-1' and second['插屏聚合id'] == 'fresh-2'
-    assert len(second['_device_supplement_timings']) == 6
+    assert 'firebase_ad_config' in {row['stage'] for row in second['_device_supplement_timings']}
     timing = next(row for row in second['_device_supplement_timings'] if row['stage'] == 'admob_preferences')
     assert timing['device_commands'] == 1
     assert timing['elapsed_seconds'] >= 0

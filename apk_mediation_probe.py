@@ -49,10 +49,11 @@ def parse_topon_presets(resources):
 def inspect_apk(apk_path, manifest, package):
     if not re.search(r'\bpackage="'+re.escape(package)+r'"', manifest):
         raise ValueError('Manifest 包名不匹配')
-    result = {'topon_new': False, 'tradplus': False, 'presets': None}
+    result = {'topon_new': False, 'thinkup': False, 'tradplus': False, 'presets': None}
     with zipfile.ZipFile(apk_path) as apk:
         # Manifest provider + actual SDK descriptor, rather than a free keyword.
         has_topon = 'com.secmtp.sdk.core.api.ATInitializationProvider' in manifest
+        has_thinkup = 'com.thinkup.core.api.TUInitializationProvider' in manifest
         has_tradplus = 'com.tradplus.ads.mgr.' in manifest
         for info in apk.infolist():
             if not re.fullmatch(r'classes\d*\.dex', info.filename):
@@ -62,6 +63,8 @@ def inspect_apk(apk_path, manifest, package):
             data = apk.read(info)
             if has_topon and b'Lcom/secmtp/sdk/core/api/ATSDK;' in data:
                 result['topon_new'] = True
+            if has_thinkup and b'Lcom/thinkup/core/api/TUSDK;' in data:
+                result['thinkup'] = True
             if has_tradplus and b'Lcom/tradplus/ads/' in data:
                 result['tradplus'] = True
         names = [i for i in apk.infolist() if re.fullmatch(r'assets/localTt/[hn][A-Za-z0-9]{5,127}\.json', i.filename)]
@@ -127,10 +130,14 @@ def probe_installed_apk(fields, adb, uid, *, manifest_reader, runner=subprocess.
                 evidence=inspect_apk(local,decoded.get('text',''),package)
             if len(_CACHE)>=8:_CACHE.clear()
             _CACHE[key]=(time.monotonic(),copy.deepcopy(evidence))
-        if evidence['topon_new']:
+        if evidence['topon_new'] or evidence.get('thinkup'):
             fields['_topon_sdk_candidate']=True
             fields['_apk_probe_without_detection'] = not fields.get('_autodetector_result_seen', False)
             fields['_apk_mediation_package']=package
+            if bool(evidence['topon_new']) != bool(evidence.get('thinkup')):
+                fields['_topon_sdk_family'] = 'secmtp' if evidence['topon_new'] else 'thinkup'
+            else:
+                fields.pop('_topon_sdk_family', None)
             if evidence['presets']:
                 fields['_topon_preset_candidates']=evidence['presets']
         if evidence['tradplus']:

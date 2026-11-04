@@ -58,9 +58,10 @@ def test_uncertain_or_target_focus_does_not_end_detection_early(monkeypatch, sta
     app, probe = app_for(monkeypatch, [check(status=state)])
     guard = EarlyForegroundGuard()
     assert app._automation_check_early_foreground_sync('com.demo', {}, guard, 15) is None
-    assert guard.finished
+    assert not guard.finished
     app._automation_run_command_with_retry_sync.assert_not_called()
-    assert not guard.due(60, has_evidence=False)
+    assert not guard.due(29, has_evidence=False)
+    assert guard.due(30, has_evidence=False)
 
 
 def test_different_foreign_packages_are_not_stable_evidence(monkeypatch):
@@ -77,7 +78,7 @@ def test_success_after_reopen_resumes_detection(monkeypatch):
     guard = EarlyForegroundGuard()
     app._automation_check_early_foreground_sync('com.demo', {}, guard, 15)
     assert app._automation_check_early_foreground_sync('com.demo', {}, guard, guard.next_check) is None
-    assert guard.finished
+    assert not guard.finished
     assert probe.call_count == 2
 
 
@@ -123,3 +124,85 @@ def test_early_review_bypasses_detection_restart_and_business_submission(monkeyp
     assert not build_aggregation_assessment(fields)['auto_submit']
     assert not is_suspected_white_package(fields)
     assert reconcile_detection_result(result)['code'] == 'APP_FOREGROUND_NOT_CONFIRMED'
+
+
+def test_verified_notification_recovery_continues_detection_without_reopen(monkeypatch):
+    app, probe = app_for(monkeypatch, [check('com.android.permissioncontroller'),
+                                      check('com.demo', 'target_foreground')])
+    app._cached_uid = '10001'
+    recovery = MagicMock(return_value={'dismissed': True, 'owner_verified': True})
+    monkeypatch.setattr('adb_pusher.retry_owned_notification_permission', recovery)
+    guard = EarlyForegroundGuard()
+    assert app._automation_check_early_foreground_sync('com.demo', {}, guard, 15) is None
+    recovery.assert_called_once_with('com.demo', '10001', stop_event=app._automation_stop_event)
+    assert probe.call_count == 2 and guard.permission_recovery_attempted and not guard.finished
+    app._automation_run_command_with_retry_sync.assert_not_called()
+
+
+def test_persistent_permission_recovery_is_bounded_once_and_never_called_crash(monkeypatch):
+    app, probe = app_for(monkeypatch, [check('com.google.android.permissioncontroller')]*2)
+    app._cached_uid = '10001'
+    app._automation_enrich_launch_failure_sync = lambda result: result
+    recovery = MagicMock(return_value={'dismissed': False, 'code': 'PERMISSION_OWNER_UNVERIFIED'})
+    monkeypatch.setattr('adb_pusher.retry_owned_notification_permission', recovery)
+    guard = EarlyForegroundGuard()
+    result = app._automation_check_early_foreground_sync('com.demo', {}, guard, 15)
+    assert result['_runtime_code'] == 'APP_FOREGROUND_NOT_CONFIRMED'
+    assert '不能据此判定闪退' in result['error']
+    assert guard.finished and guard.permission_recovery_attempted
+    assert app._automation_check_early_foreground_sync('com.demo', {}, guard, 45) is None
+    recovery.assert_called_once()
+    assert probe.call_count == 2
+    app._automation_run_command_with_retry_sync.assert_not_called()
+
+
+def test_cancellation_after_permission_recovery_does_not_probe_or_submit(monkeypatch):
+    app, probe = app_for(monkeypatch, [check('com.android.permissioncontroller')])
+    def recover(*args, **kwargs):
+        app._automation_stop_event.set()
+        return {'dismissed': False}
+    monkeypatch.setattr('adb_pusher.retry_owned_notification_permission', recover)
+    with pytest.raises(RuntimeError, match='用户已停止'):
+        app._automation_check_early_foreground_sync('com.demo', {}, EarlyForegroundGuard(), 15)
+    assert probe.call_count == 1
+
+
+def stolen_foreground(package='com.sqh.market', pids=(8649,)):
+    return {'confirmed': False, 'status': 'other_foreground', 'samples': [
+        {'status': 'other_foreground', 'source': 'activity', 'package': package,
+         'activity': '.scripts.maintenance.AppMaintenanceDemoActivity',
+         'pids': list(pids), 'process_state': 'running' if pids else 'not_observed'},
+    ] * 2}
+
+
+def test_restore_foreground_keeps_detection_after_a_third_party_steal(monkeypatch):
+    app, probe = app_for(monkeypatch, [
+        {'confirmed': True, 'status': 'target_foreground', 'samples': [
+            {'status': 'target_foreground', 'source': 'activity', 'package': 'com.demo',
+             'pids': [8649], 'process_state': 'running'}]},
+    ])
+    check = app._automation_restore_foreground_sync('com.demo', stolen_foreground())
+    assert check['confirmed']
+    app._automation_run_command_with_retry_sync.assert_called_once()
+    args = app._automation_run_command_with_retry_sync.call_args.args[0]
+    assert 'monkey' in args and 'force-stop' not in args and 'clear' not in ' '.join(args)
+    event = app._automation_report_event.call_args
+    assert event.args[0] == 'foreground_recovery'
+    assert event.kwargs['details']['status'] == 'recovered'
+    assert event.kwargs['details']['occupier'] == 'com.sqh.market'
+
+
+def test_restore_foreground_gives_up_and_leaves_the_review_path(monkeypatch):
+    app, probe = app_for(monkeypatch, [stolen_foreground(), stolen_foreground()])
+    check = app._automation_restore_foreground_sync('com.demo', stolen_foreground())
+    assert not check['confirmed']
+    assert app._automation_run_command_with_retry_sync.call_count == 2
+    assert [c.kwargs['details']['status'] for c in app._automation_report_event.call_args_list] == ['retry', 'retry']
+
+
+def test_restore_foreground_does_nothing_when_the_process_is_gone(monkeypatch):
+    app, probe = app_for(monkeypatch, [])
+    check = app._automation_restore_foreground_sync('com.demo', stolen_foreground(pids=()))
+    assert not check['confirmed']
+    app._automation_run_command_with_retry_sync.assert_not_called()
+    probe.assert_not_called()

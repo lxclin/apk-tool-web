@@ -105,7 +105,7 @@ def test_timely_missing_field_keeps_original_review_reason():
 
 
 @pytest.mark.parametrize('code,status', [('DETECTION_STAGE_TIMEOUT', '检测超时待复检'),
-                                        ('DETECTION_LOG_INCOMPLETE', '日志采集待复检')])
+                                        ('DETECTION_LOG_INCOMPLETE', '日志采集异常')])
 def test_detection_review_blocks_writes_and_survives_refresh(code, status):
     from automation_adaptation import (detection_field_issue, non_game_empty_backend_note,
         is_suspected_white_package, build_aggregation_assessment, reconcile_detection_result)

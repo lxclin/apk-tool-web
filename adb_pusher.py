@@ -17,6 +17,8 @@ import xml.etree.ElementTree as ET
 import glob
 from contextvars import ContextVar
 from contextlib import contextmanager
+from device_operation_audit import (CommandAudit, run_audited, operation_context,
+                                    resolve_command_serial)
 
 _bound_device_serial = ContextVar('apk_tool_bound_device_serial', default=None)
 
@@ -40,14 +42,23 @@ from crash_rules import classify_crash_log
 from mediation_config import supplement_family_config
 from admob_assets import supplement_admob_assets
 from admob_preferences import supplement_admob_preferences
-from max_preferences import supplement_max_preferences
+from max_preferences import supplement_max_preferences, supplement_applovin_sdk_key_static
 from tradplus_fields import supplement_tradplus_fields
+from tradplus_apk import supplement_tradplus_apk
+from tradplus_config import supplement_tradplus_config
+from topon_apk import supplement_topon_apk
+from initial_activity import supplement_initial_activity
+from af_key_validation import value_check as af_value_check, sanitize_detector_key, usable_af_key
+from host_admob_evidence import supplement_host_admob_callbacks
+from mediation_ownership import reconcile_admob_parent
+from firebase_ad_config import supplement_firebase_ad_config
+from appsflyer_supplement import supplement_af_key
 from recognition_rules import rule_identity
 from max_log_events import (parse_max_log_event, extract_max_runtime_ad_unit_ids,
                             unity_max_replaces_failed_levelplay)
 from ad_unit_validation import normalize_ad_unit_id, ADMOB_UNIT
 from apk_mediation_probe import probe_installed_apk, apply_topon_preset_candidates
-from automation_timing import operation_budget, operation_timeout, precheck_timeout_result
+from automation_timing import ElapsedBudget, operation_budget, operation_timeout, precheck_timeout_result
 from workflow_engine import google_login_screen
 
 DEFAULT_KEEP_THIRD_PARTY_PACKAGES = [
@@ -207,6 +218,11 @@ PLAY_STORE_DEVICE_UNSUPPORTED_TEXTS = (
     "your device is not compatible with this version",
     "this app isn't compatible with your device",
     "this app is not compatible with your device",
+    "this app is available only for your other devices",
+    "this app is only available for your other devices",
+    "此应用仅适用于您的其他设备",
+    "此应用仅适用于你的其他设备",
+    "此应用仅可在您的其他设备上使用",
 )
 PLAY_STORE_COUNTRY_UNSUPPORTED_TEXTS = (
     "您所在的国家或地区无法使用此应用",
@@ -1218,7 +1234,7 @@ def resolve_app_launcher_components(package_name: str) -> list[str]:
     return candidates
 
 
-def launch_app_with_fallback(package_name: str, *, timeout: float = 20) -> dict:
+def launch_app_with_fallback(package_name: str, *, timeout: float = 20, explicit_only: bool = False) -> dict:
     """Launch an app with monkey, then explicit launcher candidates if needed."""
     package_name = resolve_google_play_package(package_name)
     if not package_name:
@@ -1228,6 +1244,31 @@ def launch_app_with_fallback(package_name: str, *, timeout: float = 20) -> dict:
             "component": "",
             "output": "无效的应用包名",
         }
+
+    if explicit_only:
+        # One fresh, package-owned launcher and one bounded start; never a
+        # guessed Activity or a repeat of the successful-but-ineffective monkey.
+        with operation_budget(timeout):
+            state = _run_adb(['get-state'], timeout=2)
+            if state.returncode or (state.stdout or '').strip() != 'device':
+                status = (state.stdout or '').strip()
+                raise RuntimeError('adb: ' + ('device ' + status if status in {'offline', 'unauthorized'} else
+                                   (state.stderr or 'no devices/emulators found').strip()))
+            if not is_package_installed(package_name):
+                return {'ok': False, 'method': 'explicit_activity', 'component': '',
+                        'output': '目标应用未安装，不能执行 Activity 启动'}
+            components = resolve_app_launcher_components(package_name)
+            components = [c for c in components if re.fullmatch(
+                re.escape(package_name) + r'/[A-Za-z_$][\w.$]*|'
+                + re.escape(package_name) + r'/\.[A-Za-z_$][\w.$]*', c)]
+            if not components:
+                return {'ok': False, 'method': 'explicit_activity', 'component': '',
+                        'output': '未取得本包可解析的启动 Activity'}
+            component = components[0]
+            started = _run_adb(['shell', 'am', 'start', '-W', '-n', component], timeout=timeout)
+            output = ((started.stdout or '') + (started.stderr or '')).strip()
+            failed = started.returncode != 0 or bool(re.search(r'Error type|Error:|Exception occurred', output))
+            return {'ok': not failed, 'method': 'explicit_activity', 'component': component, 'output': output}
 
     monkey = _run_adb(
         [
@@ -1520,6 +1561,7 @@ def inspect_installed_package_attribution(
     package_name: str,
     *,
     adb_path: str | None = None,
+    serial: str | None = None,
 ) -> dict:
     """Use the installed base.apk as a fallback attribution data source.
 
@@ -1528,6 +1570,9 @@ def inspect_installed_package_attribution(
     """
     package_name = str(package_name or "").strip()
     adb = str(adb_path or get_adb_path() or "").strip()
+    if serial is not None and not re.fullmatch(r'[A-Za-z0-9_.:-]+', serial):
+        return {'ok': False, 'code': 'DEVICE_IDENTITY_INVALID', 'message': '归因补查设备身份无效'}
+    prefix = [adb, '-s', serial] if serial else _adb_prefix(adb)
     if not package_name:
         return {
             "ok": False,
@@ -1542,12 +1587,12 @@ def inspect_installed_package_attribution(
         }
     try:
         path_result = subprocess.run(
-            [adb, "shell", "pm", "path", package_name],
+            [*prefix, "shell", "pm", "path", package_name],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
+            timeout=operation_timeout(20),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {
@@ -1569,12 +1614,12 @@ def inspect_installed_package_attribution(
         local_base_apk = os.path.join(temp_dir, "base.apk")
         try:
             pull_result = subprocess.run(
-                [adb, "pull", remote_base_apk, local_base_apk],
+                [*prefix, "pull", remote_base_apk, local_base_apk],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=120,
+                timeout=operation_timeout(120),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {
@@ -1591,7 +1636,8 @@ def inspect_installed_package_attribution(
                 "message": f"拉取 base.apk 失败{f': {detail}' if detail else ''}",
                 "remote_path": remote_base_apk,
             }
-        decoded = dump_apk_android_manifest(local_base_apk)
+        decoded = (dump_apk_android_manifest(local_base_apk, timeout_seconds=operation_timeout(30))
+                   if serial else dump_apk_android_manifest(local_base_apk))
         if not decoded.get("ok"):
             decoded["remote_path"] = remote_base_apk
             return decoded
@@ -2124,6 +2170,48 @@ def dismiss_safe_interrupting_dialog() -> dict:
     return dismiss_safe_first_run_dialog(nodes)
 
 
+def retry_owned_notification_permission(package: str, uid: str, *, stop_event=None) -> dict:
+    """Retry only the existing notification-deny action after proving its caller.
+
+    No permission grants, settings changes or generic buttons are introduced.
+    The selected device binding and outer operation budget are inherited.
+    """
+    from permission_recovery import permission_owner
+    def cancelled():
+        return stop_event is not None and stop_event.is_set()
+    if cancelled():
+        return {'dismissed':False,'code':'PERMISSION_RECOVERY_CANCELLED'}
+    if not re.fullmatch(r'[\w]+(?:\.[\w]+)+', package) or not str(uid or '').isdigit():
+        return {'dismissed':False,'code':'PERMISSION_OWNER_UNVERIFIED'}
+    try:
+        with operation_budget(8):
+            def current():
+                result = _run_adb(['shell','dumpsys','activity','activities'], timeout=2)
+                if result.returncode:
+                    return None
+                value = result.stdout
+                text = value.decode('utf-8',errors='replace') if isinstance(value,bytes) else value
+                return permission_owner(text, package, uid)
+            owner = current()
+            if cancelled():
+                return {'dismissed':False,'code':'PERMISSION_RECOVERY_CANCELLED'}
+            if not owner:
+                return {'dismissed':False,'code':'PERMISSION_OWNER_UNVERIFIED'}
+            nodes = collect_device_ui_nodes()
+            if cancelled():
+                return {'dismissed':False,'code':'PERMISSION_RECOVERY_CANCELLED'}
+            # UI collection can take time. Recheck the exact resumed record
+            # before using any node from the snapshot.
+            if current() != owner:
+                return {'dismissed':False,'code':'PERMISSION_OWNER_CHANGED'}
+            if cancelled():
+                return {'dismissed':False,'code':'PERMISSION_RECOVERY_CANCELLED'}
+            result = dismiss_notification_permission_dialog(nodes)
+            return {**result,'owner_verified':True,'target_package':package}
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return {'dismissed':False,'code':'PERMISSION_RECOVERY_READ_FAILED'}
+
+
 REWARDED_AD_ACTION_LABELS = {
     "watch ad", "watch an ad", "watch video", "watch a video",
     "watch ad to get reward", "watch video to get reward",
@@ -2185,6 +2273,7 @@ def install_google_play_app(
     poll_interval_seconds: float = 3,
     on_progress=None,
     return_after_start: bool = False,
+    cancelled=None,
 ) -> dict:
     """Click Play Store's Install button and optionally wait for installation."""
     package_name = resolve_google_play_package(package_name)
@@ -2194,7 +2283,20 @@ def install_google_play_app(
             "code": "INVALID_PACKAGE",
             "message": "无效的应用包名",
         }
-    if is_package_installed(package_name):
+    def stopped():
+        return cancelled is not None and cancelled()
+
+    def stopped_result():
+        return {"ok": False, "code": "DOWNLOAD_CANCELLED", "message": "用户已停止 Google Play 下载检查"}
+
+    if stopped():
+        return stopped_result()
+    timer = ElapsedBudget(max(1, timeout_seconds), clock=time.monotonic, wall_clock=time.time)
+    with operation_budget(min(30, timer.remaining)):
+        installed = is_package_installed(package_name)
+    if stopped():
+        return stopped_result()
+    if installed:
         return {
             "ok": True,
             "code": "ALREADY_INSTALLED",
@@ -2205,12 +2307,34 @@ def install_google_play_app(
     confirmation_labels = {
         "安装", "install", "继续", "continue", "确定", "ok", "接受", "accept"
     }
-    deadline = time.monotonic() + max(1, timeout_seconds)
+    # Waiting for a missing control is different from downloading a real APK.
+    # Slow downloads retain the caller's budget after a successful Install tap.
+    button_wait_seconds = min(30, timer.limit)
     install_clicked = False
     last_texts: list[str] = []
 
-    while time.monotonic() < deadline:
-        if is_package_installed(package_name):
+    def phase_remaining():
+        return timer.remaining if install_clicked else min(
+            timer.remaining, max(0, button_wait_seconds - timer.elapsed))
+
+    def pause():
+        until = time.monotonic() + min(max(0, poll_interval_seconds), phase_remaining())
+        while not stopped():
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.2, remaining))
+
+    while timer.remaining > 0:
+        if stopped():
+            return stopped_result()
+        if phase_remaining() <= 0:
+            break
+        with operation_budget(phase_remaining()):
+            installed = is_package_installed(package_name)
+        if stopped():
+            return stopped_result()
+        if installed:
             return {
                 "ok": True,
                 "code": "INSTALLED",
@@ -2218,9 +2342,12 @@ def install_google_play_app(
             }
 
         try:
-            nodes = collect_device_ui_nodes()
+            with operation_budget(phase_remaining()):
+                nodes = collect_device_ui_nodes()
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             nodes = []
+        if stopped():
+            return stopped_result()
         texts = _normalized_play_store_texts([
             value
             for node in nodes
@@ -2246,10 +2373,16 @@ def install_google_play_app(
                 "message": "Google Play 要求登录或身份验证，已停止自动下载",
             }
 
+        if timer.remaining <= 0 or (not install_clicked and timer.elapsed >= button_wait_seconds):
+            break
         labels = confirmation_labels if install_clicked else install_labels
         action_node = _find_action_node(nodes, labels)
         if action_node is not None:
-            if _tap_ui_node(action_node):
+            with operation_budget(phase_remaining()):
+                tapped = _tap_ui_node(action_node)
+            if stopped():
+                return stopped_result()
+            if tapped:
                 install_clicked = True
                 if on_progress:
                     on_progress("已点击安装，Google Play 将在后台下载")
@@ -2259,8 +2392,7 @@ def install_google_play_app(
                         "code": "DOWNLOAD_STARTED",
                         "message": "已发起 Google Play 下载，转入后台等待安装",
                     }
-                if poll_interval_seconds > 0:
-                    time.sleep(poll_interval_seconds)
+                pause()
                 continue
 
         if not install_clicked and texts:
@@ -2274,18 +2406,20 @@ def install_google_play_app(
 
         if on_progress:
             on_progress(
-                "正在等待安装完成..." if install_clicked else "正在等待“安装”按钮出现..."
+                "正在等待安装完成..." if install_clicked else
+                f"正在等待“安装”按钮出现（剩余 {max(0, int(button_wait_seconds - timer.elapsed))} 秒）..."
             )
-        if poll_interval_seconds > 0:
-            time.sleep(poll_interval_seconds)
+        pause()
 
+    if stopped():
+        return stopped_result()
     if not install_clicked:
-        message = "等待 Google Play“安装”按钮超时"
+        message = "Google Play 未出现可用安装按钮，已结束等待"
     else:
         message = "Google Play 下载或安装超时"
     return {
         "ok": False,
-        "code": "INSTALL_TIMEOUT",
+        "code": "INSTALL_TIMEOUT" if install_clicked else "INSTALL_BUTTON_NOT_FOUND",
         "message": message,
         "visible_texts": last_texts,
     }
@@ -2542,7 +2676,7 @@ class PackageRuntimeMonitor:
             message = (
                 "应用任务被移除，未发现闪退"
                 if evidence.get("exit_reason") == "TASK_REMOVED"
-                else "包体在自动化检测过程中异常退出，疑似闪退，暂不适配"
+                else "目标应用进程已退出，未取得明确崩溃证据，需人工检查"
             )
             return {
                 "ok": False,
@@ -2563,6 +2697,8 @@ def run_app_launch_precheck(
     observation_seconds: float = 20,
     poll_interval_seconds: float = 2,
     on_progress=None,
+    explicit_only: bool = False,
+    cancelled=None,
 ) -> dict:
     """Launch an installed app and perform the install-time UI precheck.
 
@@ -2579,24 +2715,73 @@ def run_app_launch_precheck(
             "message": "无效的应用包名",
         }
     if not is_package_installed(package_name):
+        try:
+            state = _run_adb(['get-state'], timeout=2)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            code = 'ADB_NOT_FOUND' if isinstance(exc, FileNotFoundError) else 'ADB_SERVER_TIMEOUT'
+            return {'ok': False, 'code': code, 'message': '设备连接查询失败，无法确认应用安装状态',
+                    'launch_diagnostics': {'status': 'device_unavailable', 'device_code': code}}
+        if state.returncode or (state.stdout or '').strip() != 'device':
+            from launch_recovery import device_error_code
+            status = (state.stdout or '').strip()
+            code = device_error_code('adb: ' + ('device ' + status if status in {'offline', 'unauthorized'} else
+                (state.stderr or '').strip())) or 'ADB_NO_DEVICE'
+            return {'ok': False, 'code': code, 'message': '设备连接不可用，无法确认应用安装状态',
+                    'launch_diagnostics': {'status': 'device_unavailable', 'device_code': code}}
         return {
             "ok": False,
             "code": "NOT_INSTALLED",
             "message": "应用尚未安装，无法执行启动预检",
         }
 
+    started_at = time.time()
+    launch = {}
+    device_unavailable = False
+
+    def diagnose(result):
+        nonlocal device_unavailable
+        from launch_diagnostics import collect_launch_failure_diagnostics, format_launch_diagnostics
+        from launch_recovery import apply_launch_diagnostics
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+        def diagnostic_run(args, **kwargs):
+            serial = args[2] if args[1:2] == ['-s'] else _bound_device_serial.get()
+            with (bound_adb_serial(serial) if serial else nullcontext()):
+                return _run_adb(args[3:] if args[1:2] == ['-s'] else args[1:], timeout=kwargs['timeout'])
+        try:
+            details = collect_launch_failure_diagnostics(get_adb_path(), package_name,
+                started_at=started_at, device_serial=_bound_device_serial.get() or None,
+                stop_event=SimpleNamespace(is_set=cancelled) if cancelled else None,
+                runner=diagnostic_run)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            details = {'status': 'unavailable', 'reason_code': 'UNKNOWN',
+                       'reason': '启动诊断读取未完成，保留原结果', 'error_type': type(exc).__name__}
+        if details.get('status') == 'cancelled':
+            return {'ok': False, 'code': 'AUTOMATION_STOPPED', 'message': '用户已停止启动检查'}
+        enriched = apply_launch_diagnostics(dict(result, fields={}), details)
+        device_unavailable = bool(details.get('device_code'))
+        evidence = dict(result)
+        if enriched['code'] in {'APP_CRASHED', 'INJECTION_NETWORK_REVIEW'} and (details.get('crash_evidence') or {}).get('crashed'):
+            evidence.update(details['crash_evidence'])
+        return dict(evidence, ok=False, code=enriched['code'],
+                    message=enriched.get('message', result['message']) + '\n启动诊断：' + format_launch_diagnostics(details),
+                    launch_diagnostics=details, launch_attempt=launch)
+
     try:
-        _run_adb(["shell", "am", "force-stop", package_name], timeout=8)
+        with operation_context('adb_pusher.run_app_launch_precheck', '启动预检前停止应用'):
+            _run_adb(["shell", "am", "force-stop", package_name], timeout=8)
         _run_adb(["logcat", "-c"], timeout=8)
-        launch = launch_app_with_fallback(package_name, timeout=15)
+        if cancelled and cancelled():
+            return {'ok': False, 'code': 'AUTOMATION_STOPPED', 'message': '用户已停止启动检查'}
+        launch = launch_app_with_fallback(package_name, timeout=15, **({'explicit_only': True} if explicit_only else {}))
         launch_output = str(launch.get("output") or "").strip()
         if not launch.get("ok"):
-            return {
+            return diagnose({
                 "ok": False,
                 "code": "LAUNCH_FAILED",
                 "message": "应用无法正常启动",
                 "summary": launch_output[-1500:],
-            }
+            })
 
         if on_progress and launch.get("method") == "explicit_activity":
             on_progress(
@@ -2614,6 +2799,8 @@ def run_app_launch_precheck(
         login_review = None
         ui_inspection_disabled = False
         while time.monotonic() < deadline:
+            if cancelled and cancelled():
+                return {'ok': False, 'code': 'AUTOMATION_STOPPED', 'message': '用户已停止启动检查'}
             running = _is_app_process_running(package_name)
             if running:
                 seen_running = True
@@ -2635,12 +2822,12 @@ def run_app_launch_precheck(
                         if evidence.get("exit_reason") == "TASK_REMOVED"
                         else "应用启动后进程退出，但没有取得明确崩溃堆栈"
                     )
-                    return {
+                    return diagnose({
                         "ok": False,
                         "code": "APP_EXITED",
                         "message": message,
                         **evidence,
-                    }
+                    })
 
             # Deal with notification/onboarding UI before evaluating the
             # login gate.  In particular, a visible guest/skip action is a
@@ -2701,12 +2888,12 @@ def run_app_launch_precheck(
                 **evidence,
             }
         if not seen_running:
-            return {
+            return diagnose({
                 "ok": False,
                 "code": "LAUNCH_FAILED",
                 "message": "发送启动命令后未检测到应用进程",
                 **evidence,
-            }
+            })
         if login_review:
             return {"ok": False, "code": "LOGIN_ENTRY_REVIEW",
                     "message": "登录入口待复检：" + str(login_review.get("message") or "尚未进入应用"),
@@ -2724,14 +2911,24 @@ def run_app_launch_precheck(
             "message": "未找到 ADB 工具",
         }
     except subprocess.TimeoutExpired:
-        return {
+        return diagnose({
             "ok": False,
             "code": "LAUNCH_CHECK_TIMEOUT",
             "message": "应用启动预检命令超时",
-        }
+        })
+    except RuntimeError as exc:
+        from launch_recovery import device_error_code
+        code = device_error_code(exc)
+        if not code:
+            raise
+        device_unavailable = True
+        return {'ok': False, 'code': code, 'message': '设备连接异常，启动检查已停止：' + str(exc),
+                'launch_diagnostics': {'status': 'device_unavailable', 'device_code': code}}
     finally:
         try:
-            _run_adb(["shell", "am", "force-stop", package_name], timeout=8)
+            if not device_unavailable:
+                with operation_context('adb_pusher.run_app_launch_precheck', '启动预检结束清理'):
+                    _run_adb(["shell", "am", "force-stop", package_name], timeout=8)
         except Exception:
             pass
 
@@ -2763,7 +2960,8 @@ def collect_device_ocr_text() -> str:
             capture_output=True,
             timeout=operation_timeout(20),
         )
-        return result.stdout.decode("utf-8", errors="replace").strip()
+        from foreground_state import command_text
+        return command_text(result.stdout).strip()
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return ""
 
@@ -3128,8 +3326,7 @@ def extract_af_key_from_content(content: str) -> str:
         match = re.search(pattern, content, re.I)
         if match:
             value = match.group(1).strip().strip("[]")
-            if value and value != "未找到":
-                return value
+            return af_value_check(value)[0]
     return ""
 
 
@@ -3624,6 +3821,11 @@ def parse_autodetector_fields(lines: list[str]) -> dict:
             # alone can still be a progressive, truncated result.
             fields["_autodetector_report_complete"] = True
 
+        elif content.startswith("包名:"):
+            package = content.replace("包名:", "", 1).strip()
+            if re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+', package):
+                fields['_detector_package'] = package
+
         elif content.startswith("初始页面Activity:"):
             fields["初始Activity"] = content.replace("初始页面Activity:", "").strip()
 
@@ -3859,8 +4061,20 @@ def parse_autodetector_fields(lines: list[str]) -> dict:
             )
             fields['完整日志'] += '\n' + '\n'.join(replacement['evidence'][-4:])
     fields = supplement_tradplus_fields(fields, scoped_lines)
+    fields = reconcile_admob_parent(fields, lines, target_pid_match[1] if target_pid_match else None)
+    fields = supplement_host_admob_callbacks(fields, lines, target_pid_match[1] if target_pid_match else None)
+    if target_pid_match:
+        fields['_detector_pid'] = target_pid_match[1]
+        from sdk_runtime_guard import annotate_topon_load_mode
+        fields = annotate_topon_load_mode(fields, lines[start:], target_pid_match[1])
+    if (target_pid_match and fields.get('_autodetector_report_complete')
+            and fields.get('_autodetector_final_verdict') == '未检测到主要聚合平台'):
+        from sdk_runtime_guard import empty_detection_evidence
+        evidence = empty_detection_evidence(lines, target_pid_match[1])
+        if evidence:
+            fields['_sdk_detection_evidence'] = evidence
     fields['_recognition_rules'] = dict(rule_identity())
-    return normalize_detected_ad_unit_ids(fields)
+    return normalize_detected_ad_unit_ids(sanitize_detector_key(fields))
 
 
 def set_adb_path(path: str):
@@ -3886,8 +4100,10 @@ def _run_adb(args: list[str], timeout: float = 8) -> subprocess.CompletedProcess
     adb = get_adb_path()
     if not adb:
         raise FileNotFoundError("adb")
-    return subprocess.run(
+    return run_audited(
         _adb_prefix(adb) + args,
+        runner=subprocess.run,
+        serial=_bound_device_serial.get() or '',
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -4839,7 +5055,7 @@ def get_app_bitness(package_name: str) -> tuple[bool, str]:
 
 
 def clear_app_cache(package_name: str) -> tuple[bool, str]:
-    """清除应用缓存"""
+    """Legacy API: stops the app and clears all data, not just cache."""
     package_name = package_name.strip()
     if not package_name:
         return False, "请输入包名"
@@ -4851,12 +5067,12 @@ def clear_app_cache(package_name: str) -> tuple[bool, str]:
         )
         output = (result.stdout + result.stderr).strip()
         if result.returncode == 0 and "Success" in output:
-            return True, "缓存清除成功"
+            return True, "应用数据清除成功（含缓存，应用已停止）"
         return False, f"清除失败\n{output}"
     except FileNotFoundError:
         return False, "未找到 ADB 工具"
     except subprocess.TimeoutExpired:
-        return False, "清除缓存超时，请检查设备连接或应用状态"
+        return False, "清除应用数据超时，请检查设备连接或应用状态"
 
 
 def force_stop_app(package_name: str) -> tuple[bool, str]:
@@ -4991,7 +5207,9 @@ def start_logcat_stream(pattern: str, uid: str | None = None):
     # 先清除旧日志缓冲，只获取启动后的新日志
     subprocess.run(_adb_prefix(adb) + ["logcat", "-c"], capture_output=True, timeout=5)
 
-    cmd = _adb_prefix(adb) + ["logcat"]
+    # Stable framing and replacement decoding match the independent archive.
+    # Arbitrary SDK bytes must not silently kill the live reader thread.
+    cmd = _adb_prefix(adb) + ["logcat", "-v", "threadtime"]
     if uid:
         cmd.extend(["--uid", uid])
 
@@ -5000,6 +5218,8 @@ def start_logcat_stream(pattern: str, uid: str | None = None):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
     return proc
@@ -5016,6 +5236,9 @@ def stop_logcat_stream(proc: subprocess.Popen, timeout: float = 3) -> None:
 
 def run_stream(cmd: list[str], on_line, on_done, cwd=None, timeout=None, on_proc=None):
     """后台线程逐行执行命令。timeout 覆盖整个执行周期（含 stdout 读取）"""
+    audit = CommandAudit(cmd, serial=_bound_device_serial.get() or '',
+                         resolver=lambda command: resolve_command_serial(command, subprocess.run))
+    cmd = audit.command
 
     def _run():
         returncode = -1
@@ -5093,6 +5316,7 @@ def run_stream(cmd: list[str], on_line, on_done, cwd=None, timeout=None, on_proc
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     pass
+        audit.finish(returncode, host_command_pid=getattr(proc, 'pid', None))
         on_done(returncode)
 
     t = threading.Thread(target=_run, daemon=True)
@@ -5233,13 +5457,7 @@ def build_backend_url(fields: dict, package_name: str) -> str:
             params["manual_applovin_sdk_key"] = key
             break
 
-    af_key = normalize_optional_parameter(fields.get("af_key", ""))
-    if not af_key:
-        for sdk in fields.get("SDK列表", []):
-            key = normalize_optional_parameter(sdk.get("key"))
-            if sdk.get("名称", "").lower() == "appsflyer" and key:
-                af_key = key
-                break
+    af_key = usable_af_key(fields)
     if af_key:
         params["af_key"] = af_key
 
@@ -5290,6 +5508,7 @@ def extract_logcat_fields(
     include_device_supplements: bool = True,
     on_progress=None,
     supplement_session=None,
+    supplement_gate=None,
 ) -> dict:
     """Read AutoDetector fields with bounded output and ADB-aware retries."""
     adb = get_adb_path()
@@ -5314,11 +5533,15 @@ def extract_logcat_fields(
         nonlocal command_count
         command_count += 1
         kwargs['timeout'] = operation_timeout(kwargs.get('timeout', 30))
+        if args and _bound_device_serial.get():
+            command = list(args[0])
+            if command and command[0] == adb and '-s' not in command:
+                args = (_adb_prefix(adb) + command[1:], *args[1:])
         return subprocess.run(*args, **kwargs)
     def bounded_manifest(path, *, timeout_seconds=30):
         return dump_apk_android_manifest(path, timeout_seconds=operation_timeout(timeout_seconds))
     for attempt in range(1, attempts + 1):
-        logcat_cmd = [adb, "logcat"]
+        logcat_cmd = [*_adb_prefix(adb), "logcat"]
         if uid:
             logcat_cmd.extend(["--uid", str(uid)])
         # Limit the dump so a noisy game cannot make ``logcat -d`` block while
@@ -5360,9 +5583,17 @@ def extract_logcat_fields(
                 lines = sorted(dict.fromkeys([*captured_lines, *lines]), key=lambda line: line[:18])
             progress("正在解析聚合参数...")
             fields = parse_autodetector_fields(lines)
+            read_supplements = include_device_supplements
+            if read_supplements and supplement_gate is not None:
+                read_supplements = bool(supplement_gate(fields, lines))
+                fields['_supplement_cadence_deferred'] = not read_supplements
             needs_supplements = bool(uid and not _complete_runtime_mediation(fields))
-            fields['_device_supplements_deferred'] = bool(needs_supplements and not include_device_supplements)
-            if needs_supplements and include_device_supplements:
+            # A log-only complete mediation result still needs independent
+            # AF-source and launch-component validation before submission.
+            needs_source_checks = bool(uid and fields.get('_autodetector_report_complete'))
+            fields['_device_supplements_deferred'] = bool(
+                (needs_supplements or needs_source_checks) and not read_supplements)
+            if needs_supplements and read_supplements:
                 timings = []
                 def measured(stage, fn):
                     started = time.monotonic()
@@ -5382,11 +5613,59 @@ def extract_logcat_fields(
                 fields = measured('admob_preferences', lambda: supplement_admob_preferences(fields, adb, uid, runner=bounded_run))
                 progress("正在补查聚合配置...")
                 fields = measured('family_config', lambda: supplement_family_config(fields, adb, uid, runner=bounded_run))
+                fields = measured('tradplus_config', lambda: supplement_tradplus_config(fields, adb, uid, runner=bounded_run))
+                fields = measured('topon_apk', lambda: supplement_topon_apk(fields, adb, uid, manifest_reader=bounded_manifest, runner=bounded_run, **static_options))
                 fields = measured('max_preferences', lambda: supplement_max_preferences(fields, adb, uid, runner=bounded_run))
                 fields = measured('topon_candidates', lambda: apply_topon_preset_candidates(fields))
                 progress("正在核对 APK 广告配置...")
                 fields = measured('admob_assets', lambda: supplement_admob_assets(fields, adb, uid, manifest_reader=bounded_manifest, runner=bounded_run, **static_options))
+                fields = measured('firebase_ad_config', lambda: supplement_firebase_ad_config(
+                    fields, adb, uid, serial=_bound_device_serial.get(), runner=bounded_run))
+                progress("正在补查 TradPlus 包体广告位...")
+                fields = measured('tradplus_apk', lambda: supplement_tradplus_apk(
+                    fields, adb, uid, manifest_reader=bounded_manifest,
+                    runner=bounded_run, **static_options))
                 fields['_device_supplement_timings'] = timings
+            if read_supplements and uid:
+                # MAX+Adjust 闸门缺 key 时（即使 ID 已齐、补查链被跳过）的静态兕底。
+                before = command_count
+                hits = supplement_session.hits if supplement_session is not None else 0
+                started = time.monotonic()
+                progress("正在核对 MAX SDK Key 静态兕底...")
+                fields = supplement_applovin_sdk_key_static(fields, adb, uid, runner=bounded_run)
+                if fields.get('_applovin_key_static_read'):
+                    fields.setdefault('_device_supplement_timings', []).append({
+                        'stage': 'applovin_key_static', 'elapsed_seconds': round(time.monotonic() - started, 4),
+                        'device_commands': command_count - before,
+                        'apk_cache_hits': (supplement_session.hits - hits) if supplement_session is not None else 0})
+            if read_supplements and uid and fields.get('_autodetector_report_complete'):
+                progress("正在核对 AppsFlyer Key 来源...")
+                before = command_count
+                hits = supplement_session.hits if supplement_session is not None else 0
+                started = time.monotonic()
+                fields = supplement_af_key(fields, adb, uid, manifest_reader=bounded_manifest,
+                    runner=bounded_run, session=supplement_session)
+                if fields.get('_af_key_lookup'):
+                    fields.setdefault('_device_supplement_timings', []).append({
+                        'stage':'appsflyer_key','elapsed_seconds':round(time.monotonic()-started,4),
+                        'device_commands':command_count-before,'apk_cache_hits':(supplement_session.hits-hits) if supplement_session is not None else 0})
+            if read_supplements and uid and fields.get('_autodetector_report_complete'):
+                before = command_count
+                started = time.monotonic()
+                fields = supplement_initial_activity(fields, adb, uid,
+                    serial=_bound_device_serial.get(), runner=bounded_run)
+                if fields.get('_initial_activity_lookup'):
+                    fields.setdefault('_device_supplement_timings', []).append({
+                        'stage': 'initial_activity', 'elapsed_seconds': round(time.monotonic() - started, 4),
+                        'device_commands': command_count - before, 'apk_cache_hits': 0})
+            if fields.get('_detector_pid'):
+                from sdk_runtime_guard import annotate_topon_load_mode, verify_topon_load_mode_owner
+                round_start = next((i for i in range(len(lines)-1, -1, -1)
+                                    if re.search(r'ZGSDK\.AutoDetector:\s*开始聚合平台检测', lines[i])), 0)
+                fields = annotate_topon_load_mode(fields, lines[round_start:], fields['_detector_pid'])
+                if fields.get('_topon_load_mode'):
+                    fields = verify_topon_load_mode_owner(fields, uid, lambda args: bounded_run(
+                        [adb, *args], capture_output=True, timeout=1.5))
             if on_line:
                 for line in lines:
                     if (

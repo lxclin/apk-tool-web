@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from automation_adaptation import validate_backend_fields, submit_backend_via_api, build_backend_submission_payload
+from automation_adaptation import build_aggregation_assessment, format_aggregation_fields
 
 PKG='com.crazywater.puzzlewater'
 
@@ -44,6 +45,35 @@ def test_api_exception_is_explicit_and_verified_marker_does_not_bypass_default_g
     assert validate_backend_fields(data,PKG)
     assert validate_backend_fields(data,PKG,allow_missing_af_key=True)==[]
     data['_af_key_missing_replay_verified']=True
+    assert validate_backend_fields(data,PKG)
+
+
+def test_verified_empty_af_success_has_current_explanation_without_opening_submission_gate():
+    data = fields()
+    data['_af_key_missing_replay_verified'] = True
+    assessment = build_aggregation_assessment(data)
+    assert assessment['replay_verified_without_af_key'] is True
+    assert assessment['auto_submit'] is False
+    assert '本轮回放已通过' in assessment['policy']
+    assert '再次提交' in assessment['policy']
+    text = format_aggregation_fields(data)
+    assert '阻断原因：af_key为空' not in text
+    assert '自动提交策略:禁止自动提交' not in text
+    assert 'AF Key已验证' in text  # Explicitly states this is NOT proven.
+    assert '不代表' in text
+    assert validate_backend_fields(data, PKG)  # No bypass from a historical marker.
+    assert validate_backend_fields(data, PKG, allow_missing_af_key=True) == []
+
+
+@pytest.mark.parametrize('changes', [{'_af_key_missing_replay_verified': False},
+    {'初始Activity': ''}, {'插屏聚合id': '', '激励视频聚合id': ''},
+    {'_aggregation_evidence_conflict': 'conflict'}, {'归因平台': 'Singular'},
+    {'_runtime_code': 'LOGCAT_READ_FAILED'}])
+def test_previous_empty_af_success_does_not_hide_new_field_or_environment_problems(changes):
+    data = {**fields(), '_af_key_missing_replay_verified': True, **changes}
+    assessment = build_aggregation_assessment(data)
+    assert assessment['replay_verified_without_af_key'] is False
+    assert '本轮回放已通过' not in assessment['policy']
     assert validate_backend_fields(data,PKG)
 
 

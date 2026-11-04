@@ -159,7 +159,7 @@ def test_inflight_grace_cannot_extend_shared_budget_and_log_reader_is_closed():
     with patch('ad_replay.current_budget',return_value=budget), \
          patch('ad_replay.force_stop_app',return_value=(True,'ok')), \
          patch('ad_replay.start_logcat_stream',return_value=proc), \
-         patch('ad_replay.subprocess.run',return_value=SimpleNamespace(returncode=0)), \
+         patch('ad_replay.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout="",stderr="")), \
          patch('ad_replay._start_logcat_reader',side_effect=reader), \
          patch('ad_replay.PackageRuntimeMonitor') as monitor, \
          patch('ad_replay.stop_logcat_stream') as close:

@@ -30,8 +30,13 @@ def test_saved_fields_do_not_combine_old_and_new_runs():
 
 def test_saved_sdk_keys_are_available_for_submit_validation():
     body = '最终判断:MAX聚合\n归因平台:AppsFlyer\nAppsflyer SDK Key:af-key\nAppLovin SDK Key:max-key\n初始Activity:com.example.Main\n插屏聚合id:valid-unit'
-    data = validated_retry_fields(task('a', body=body))
+    data = fields_from_notes(body.replace('af-key', 'valid-af-key-123'))
     assert {'名称': 'AppLovin', 'key': 'max-key'} in data['SDK列表']
+    assert data['_af_key_status'] == 'candidate'
+    with pytest.raises(ValueError, match='来源尚未确认'):
+        validated_retry_fields(task('a', body=body.replace('af-key', 'valid-af-key-123')))
+    with pytest.raises(ValueError, match='重新检测'):
+        validated_retry_fields(task('a', body=body.replace('af-key', 'currentLangCode')))
 
 
 def app():

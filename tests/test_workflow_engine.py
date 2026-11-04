@@ -8,7 +8,7 @@ from workflow_engine import (
 
 def test_precheck_policies_are_shared_and_explicit():
     assert needs_precheck_backend_submission({"code": "IAP_ONLY"})
-    assert needs_precheck_backend_submission({"code": "ALL_NETWORK_NO_PACKAGE"})
+    assert not needs_precheck_backend_submission({"code": "ALL_NETWORK_NO_PACKAGE"})
     assert not needs_precheck_backend_submission({"code": "HAS_ADS"})
     assert should_install_after_precheck({"code": "NO_ADS_OR_IAP"})
     assert should_install_after_precheck({"continue_adaptation": True})

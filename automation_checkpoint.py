@@ -142,6 +142,38 @@ def resumable_summary(data: dict | None) -> str:
     )
 
 
+def interruption_notice(data: dict | None, *, running: bool = False) -> dict | None:
+    """Describe a saved, idle queue without changing its recovery state."""
+    checkpoint = validate_checkpoint(data)
+    if running or not checkpoint or checkpoint.get('status') not in ACTIVE_STATUSES:
+        return None
+    pending = pending_task_indexes(checkpoint)
+    index = checkpoint['current_index']
+    if index not in pending:
+        index = pending[0]
+    interruption = checkpoint.get('interruption')
+    interruption = interruption if isinstance(interruption, dict) else {}
+    reason = str(interruption.get('message') or checkpoint.get('last_error') or '').strip()
+    reason = reason or '上次执行未完成，未记录具体中断原因；请先检查设备和日志。'
+    stage = checkpoint.get('stage', 'queued')
+    stage_label = {
+        'queued': '等待执行', 'preparing': 'ADB 前置', 'detecting': '聚合检测',
+        'fields_detected': '参数已识别', 'backend_verified': '后台已生效，等待回放',
+    }.get(stage, stage)
+    guidance = {
+        'fields_detected': '恢复后从参数回填继续，并校验后台后回放。',
+        'backend_verified': '恢复后重新校验后台，再继续回放。',
+    }.get(stage, '恢复后从当前包的前置步骤重新检查，再继续剩余任务。')
+    return {
+        'title': '适配已中断 · 等待恢复',
+        'reason': reason,
+        'package_name': checkpoint['tasks'][index]['package_name'],
+        'stage': stage_label,
+        'remaining': len(pending),
+        'guidance': guidance,
+    }
+
+
 class AutomationCheckpointStore:
     def __init__(self, path: str):
         self.path = os.path.abspath(path)

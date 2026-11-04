@@ -1,0 +1,397 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3300" height="4706" viewBox="0 0 3300 4706">
+<rect width="3300" height="4706" fill="#f4f7fb"/>
+<text x="90" y="57" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="74" font-weight="700" fill="#18283c" dominant-baseline="text-before-edge">APK Tool 自动聚合适配 · 完整工作流</text>
+<text x="94" y="157" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="36" font-weight="400" fill="#53667e" dominant-baseline="text-before-edge">APK补查 / 接口提交与回读 / 各系统同步 / 原始日志归档 / 定期复盘闭环</text>
+<text x="94" y="217" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="31" font-weight="400" fill="#53667e" dominant-baseline="text-before-edge">依据源码 v63 · 2026.10.30    实际运行版本以每轮报告为准</text>
+<rect x="2280" y="205" width="284" height="55" rx="15" fill="#e4f4ec" stroke="none" stroke-width="2"/>
+<text x="2300" y="216" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="27" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">实线：阶段顺序</text>
+<rect x="2592" y="205" width="618" height="55" rx="15" fill="#fff0d6" stroke="none" stroke-width="2"/>
+<text x="2612" y="216" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="27" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">虚线：条件分支 / 复盘反馈</text>
+<rect x="90" y="390" width="980" height="2259" rx="28" fill="#ffffff" stroke="#d9e2ef" stroke-width="2"/>
+<rect x="91" y="391" width="978" height="132" rx="26" fill="#2563eb" stroke="none" stroke-width="0"/>
+<rect x="91" y="475" width="978" height="48" fill="#2563eb"/>
+<text x="116" y="412" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="51" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">01</text>
+<text x="211" y="414" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="43" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">今日名单 · 预检 · 安装</text>
+<text x="118" y="475" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#f1f7ff" dominant-baseline="text-before-edge">先筛任务，再判断能否进入检测</text>
+<rect x="120" y="548" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="120" y="563" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="143" y="569" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">读取今日 Asana 执行区段</text>
+<text x="143" y="627" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">取得任务GID、包名、UP2 AppID与历史状态；整批入口刷新今日列</text>
+<text x="143" y="667" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">表。</text>
+<rect x="120" y="752" width="920" height="144" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="120" y="767" width="6" height="114" rx="3" fill="#2563eb"/>
+<text x="143" y="773" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">检查任务资格</text>
+<text x="143" y="831" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">已完成、已加黑或不可重试终态跳过；指定重测先重置为待处理。</text>
+<rect x="120" y="916" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="120" y="931" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="143" y="937" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">Google Play 页面预检</text>
+<text x="143" y="995" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">先看页面无包；再看日本包规则、广告/内购标识、地区与设备限制</text>
+<text x="143" y="1035" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">。</text>
+<rect x="120" y="1120" width="920" height="224" rx="18" fill="#fff1f1" stroke="#e5b2b2" stroke-width="2"/>
+<rect x="120" y="1135" width="6" height="194" rx="3" fill="#b34748"/>
+<text x="143" y="1141" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#b34748" dominant-baseline="text-before-edge">条件分支：命中后终止本包适配</text>
+<text x="143" y="1181" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#b34748" dominant-baseline="text-before-edge">明确加黑条件 → 专用接口</text>
+<text x="143" y="1239" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">仅内购无广告，或满足日本包规则：写具体理由，a2_open=false，</text>
+<text x="143" y="1279" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">刷新缓存并回读。</text>
+<rect x="120" y="1364" width="920" height="224" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="1379" width="6" height="194" rx="3" fill="#a96407"/>
+<text x="143" y="1385" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">条件分支：仍需人工确认时</text>
+<text x="143" y="1425" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">页面未知 / Google 登录 → 人工检查</text>
+<text x="143" y="1483" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">页面信息不足时重开复检一次；Google登录需确认游客/跳过入口，</text>
+<text x="143" y="1523" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">仅回填Asana，不自动后台加黑。</text>
+<rect x="120" y="1608" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="120" y="1623" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="143" y="1629" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">下载安装与第三方兜底</text>
+<text x="143" y="1687" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">优先Play；默认第三方 Aptoide → APKPure。APKCombo默认自动兜</text>
+<text x="143" y="1727" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">底暂停，按所选策略执行。</text>
+<rect x="120" y="1812" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="1827" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="143" y="1833" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">确认下载结果，后台安装继续监控</text>
+<text x="143" y="1891" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">本机不能下载且启用渠道均确认无包 → 全网无包，暂不适配；网络/</text>
+<text x="143" y="1931" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">解析失败不等于无包。</text>
+<rect x="120" y="2016" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="120" y="2031" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="143" y="2037" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">启动观察与清理</text>
+<text x="143" y="2095" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">检查崩溃、进程退出和登录阻挡；正常或可复检任务进入聚合队列。</text>
+<text x="143" y="2135" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">预检结束确认停止应用。</text>
+<rect x="120" y="2220" width="920" height="224" rx="18" fill="#f4f6f8" stroke="#cbd3de" stroke-width="2"/>
+<rect x="120" y="2235" width="6" height="194" rx="3" fill="#53667e"/>
+<text x="143" y="2241" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#53667e" dominant-baseline="text-before-edge">设备规则说明</text>
+<text x="143" y="2281" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#53667e" dominant-baseline="text-before-edge">设备分支</text>
+<text x="143" y="2339" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">G99可复核历史安装失败、启动失败及闪退任务；普通设备按自身可</text>
+<text x="143" y="2379" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">执行状态筛选。</text>
+<polyline points="580.0,734 580.0,750" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,750 572.1596915660401,737.2121321691075 587.8403084339599,737.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,898 580.0,914" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,914 572.1596915660401,901.2121321691075 587.8403084339599,901.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,1102 580.0,1118" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,1118 572.1596915660401,1105.2121321691075 587.8403084339599,1105.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,1794 580.0,1810" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,1810 572.1596915660401,1797.2121321691075 587.8403084339599,1797.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,1998 580.0,2014" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,2014 572.1596915660401,2001.2121321691075 587.8403084339599,2001.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,1105 1054,1105 1054,1601 580.0,1601 580.0,1606" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,1606 572.1596915660401,1593.2121321691075 587.8403084339599,1593.2121321691075" fill="#2563eb"/>
+<polyline points="120,1008.0 106,1008.0 106,1476.0 118,1476.0" fill="none" stroke="#a96407" stroke-width="3" stroke-linejoin="round" stroke-dasharray="12 10"/>
+<polygon points="118,1476.0 105.21213216910742,1483.84030843396 105.21213216910742,1468.15969156604" fill="#a96407"/>
+<rect x="1160" y="390" width="980" height="2259" rx="28" fill="#ffffff" stroke="#d9e2ef" stroke-width="2"/>
+<rect x="1161" y="391" width="978" height="132" rx="26" fill="#087f8c" stroke="none" stroke-width="0"/>
+<rect x="1161" y="475" width="978" height="48" fill="#087f8c"/>
+<text x="1186" y="412" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="51" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">02</text>
+<text x="1281" y="414" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="43" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">插件检测 · APK补查</text>
+<text x="1188" y="475" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#f1f7ff" dominant-baseline="text-before-edge">先看本轮日志，再按缺项补查</text>
+<rect x="1190" y="548" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="563" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="569" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">任务开始即建结构化报告</text>
+<text x="1213" y="627" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">绑定包名、任务、AppID与实际加载规则版本；开始阶段耗时和进程</text>
+<text x="1213" y="667" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">监控。</text>
+<rect x="1190" y="752" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="767" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="773" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">设备体检与注入准备</text>
+<text x="1213" y="831" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">核对设备/网络、安装与位数；写配置、推送配置并执行注入准备，</text>
+<text x="1213" y="871" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">确认当前UID。</text>
+<rect x="1190" y="956" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="1190" y="971" width="6" height="154" rx="3" fill="#178157"/>
+<text x="1213" y="977" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">启动前开启目标 UID 原始日志</text>
+<text x="1213" y="1035" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">固定设备和包归属；清理旧检测窗口，开始采集后启动应用。检测与</text>
+<text x="1213" y="1075" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">回放期间持续记录。</text>
+<rect x="1190" y="1160" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="1175" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="1181" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">监听插件检测与运行状态</text>
+<text x="1213" y="1239" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">提取主聚合、归因、广告位、Key、Activity；同时检查崩溃、异常退</text>
+<text x="1213" y="1279" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">出及日志完整性。</text>
+<rect x="1190" y="1364" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="1379" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="1385" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">按缺项读取设备缓存 / 配置</text>
+<text x="1213" y="1443" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">AdMob、TopOn、MAX及Firebase等按各自条件触发；候选与已确</text>
+<text x="1213" y="1483" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">认参数分开。</text>
+<rect x="1190" y="1568" width="920" height="304" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="1583" width="6" height="274" rx="3" fill="#087f8c"/>
+<text x="1213" y="1589" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">本轮展开重点</text>
+<text x="1213" y="1629" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">APK查询必要信息 · 独立展开</text>
+<text x="1213" y="1687" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">① Manifest：包归属、初始化组件、启动入口</text>
+<text x="1213" y="1727" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">② DEX / 资源：SDK调用、初始化实参、广告配置</text>
+<text x="1213" y="1767" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">③ 受支持的.so：JNI实参→字段→SDK构造/加载</text>
+<text x="1213" y="1807" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">④ 核对AppID、类型和运行期拒绝，仅补可靠缺项</text>
+<rect x="1190" y="1892" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="1907" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="1913" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">按平台及字段核验来源</text>
+<text x="1213" y="1971" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">TradPlus明确但缺ID时进入类型调用链补查；AF查格式及真实初始</text>
+<text x="1213" y="2011" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">化来源；必要时补查Activity。</text>
+<rect x="1190" y="2096" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="1190" y="2111" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="1213" y="2117" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">有界复检与晚到结果核对</text>
+<text x="1213" y="2175" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">需要时重启复检；判失败前再查本轮日志/归档。解析不支持或中断</text>
+<text x="1213" y="2215" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">记“未完成”，不能当作没有广告。</text>
+<polyline points="1650.0,734 1650.0,750" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,750 1642.15969156604,737.2121321691075 1657.84030843396,737.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,938 1650.0,954" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,954 1642.15969156604,941.2121321691075 1657.84030843396,941.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,1142 1650.0,1158" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,1158 1642.15969156604,1145.2121321691075 1657.84030843396,1145.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,1346 1650.0,1362" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,1362 1642.15969156604,1349.2121321691075 1657.84030843396,1349.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,1550 1650.0,1566" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,1566 1642.15969156604,1553.2121321691075 1657.84030843396,1553.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,1874 1650.0,1890" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,1890 1642.15969156604,1877.2121321691075 1657.84030843396,1877.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,2078 1650.0,2094" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,2094 1642.15969156604,2081.2121321691075 1657.84030843396,2081.2121321691075" fill="#9eafc2"/>
+<rect x="2230" y="390" width="980" height="2259" rx="28" fill="#ffffff" stroke="#d9e2ef" stroke-width="2"/>
+<rect x="2231" y="391" width="978" height="132" rx="26" fill="#2563eb" stroke="none" stroke-width="0"/>
+<rect x="2231" y="475" width="978" height="48" fill="#2563eb"/>
+<text x="2256" y="412" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="51" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">03</text>
+<text x="2351" y="414" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="43" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">规则校验 · 接口 · 回放</text>
+<text x="2258" y="475" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#f1f7ff" dominant-baseline="text-before-edge">参数可靠，后台生效，才进入回放</text>
+<rect x="2260" y="548" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="563" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="569" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">先检查环境、归属与证据冲突</text>
+<text x="2283" y="627" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">崩溃、日志不完整、阻挡弹窗或类型/归属冲突先分流；不从空参数</text>
+<text x="2283" y="667" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">反推白包。</text>
+<rect x="2260" y="752" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="767" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="773" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">归因及空聚合分流</text>
+<text x="2283" y="831" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">明确归因不含Adjust或AppsFlyer → 对应暂不适配；混合归因按已有</text>
+<text x="2283" y="871" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">允许规则处理。</text>
+<rect x="2260" y="956" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="2260" y="971" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="2283" y="977" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">缺主聚合且无有效线索，再查下载量</text>
+<text x="2283" y="1035" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">排除其他阻断后：低于当前18万阈值 → 疑似白包；达到阈值 → 聚合</text>
+<text x="2283" y="1075" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">为空并列Xw。查不到不判白包。</text>
+<rect x="2260" y="1160" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="1175" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="1181" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">检查Activity、广告ID和必要Key</text>
+<text x="2283" y="1239" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">候选/格式错误不得当有效Key提交；TradPlus解析未完成时不直接按</text>
+<text x="2283" y="1279" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">“无ID”回填。</text>
+<rect x="2260" y="1364" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="1379" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="1385" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">正常提交路径</text>
+<text x="2283" y="1425" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">正常路径：先回填 Asana 字段</text>
+<text x="2283" y="1483" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">保存本轮识别字段、来源和策略；不是提前宣布适配成功。</text>
+<rect x="2260" y="1568" width="920" height="224" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="2260" y="1583" width="6" height="194" rx="3" fill="#a96407"/>
+<text x="2283" y="1589" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">独立的空AF试播路径</text>
+<text x="2283" y="1629" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">仅缺AF且其他条件合格 → 专用试播</text>
+<text x="2283" y="1687" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">允许空AF提交后验证；错误字符串不能作为有效AF Key。展示成功</text>
+<text x="2283" y="1727" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">也不代表AF归因有效。</text>
+<rect x="2260" y="1812" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="1827" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="1833" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">接口提交后台适配参数</text>
+<text x="2283" y="1891" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">提交聚合类型、广告位、Activity及适用的Key/归因等；保存提交快</text>
+<text x="2283" y="1931" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">照和接口回执。</text>
+<rect x="2260" y="2016" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="2031" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="2037" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">刷新A2包缓存 → 列表接口回读</text>
+<text x="2283" y="2095" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">核对实际保存字段与本次提交一致；回读/缓存未确认时不进入回放</text>
+<text x="2283" y="2135" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">，记录待补步骤。</text>
+<rect x="2260" y="2220" width="920" height="184" rx="18" fill="#f1f6ff" stroke="#b9d0fb" stroke-width="2"/>
+<rect x="2260" y="2235" width="6" height="154" rx="3" fill="#2563eb"/>
+<text x="2283" y="2241" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#2563eb" dominant-baseline="text-before-edge">后台确认后，重启并验证聚合回放</text>
+<text x="2283" y="2299" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">关联当前包、进程、ID与session；分别检查加载、展示开始和真实</text>
+<text x="2283" y="2339" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">展示回调。</text>
+<rect x="2260" y="2424" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="2260" y="2439" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="2283" y="2445" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">候选ID有界轮换；失败前核对归档</text>
+<text x="2283" y="2503" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">按原因限制次数和总耗时。SDK不兼容、加载模式错误等明确证据提</text>
+<text x="2283" y="2543" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">前分流，不无限重启。</text>
+<polyline points="2720.0,734 2720.0,750" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,750 2712.1596915660402,737.2121321691075 2727.8403084339598,737.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,938 2720.0,954" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,954 2712.1596915660402,941.2121321691075 2727.8403084339598,941.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,1142 2720.0,1158" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,1158 2712.1596915660402,1145.2121321691075 2727.8403084339598,1145.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,1346 2720.0,1362" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,1362 2712.1596915660402,1349.2121321691075 2727.8403084339598,1349.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,1794 2720.0,1810" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,1810 2712.1596915660402,1797.2121321691075 2727.8403084339598,1797.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,1998 2720.0,2014" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,2014 2712.1596915660402,2001.2121321691075 2727.8403084339598,2001.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,2202 2720.0,2218" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,2218 2712.1596915660402,2205.2121321691075 2727.8403084339598,2205.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,2406 2720.0,2422" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,2422 2712.1596915660402,2409.2121321691075 2727.8403084339598,2409.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,1553 3194,1553 3194,1805 2720.0,1805 2720.0,1810" fill="none" stroke="#2563eb" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,1810 2712.1596915660402,1797.2121321691075 2727.8403084339598,1797.2121321691075" fill="#2563eb"/>
+<polyline points="2260,1252.0 2246,1252.0 2246,1680.0 2258,1680.0" fill="none" stroke="#a96407" stroke-width="3" stroke-linejoin="round" stroke-dasharray="12 10"/>
+<polygon points="2258,1680.0 2245.2121321691075,1687.84030843396 2245.2121321691075,1672.15969156604" fill="#a96407"/>
+<rect x="2230" y="2869" width="980" height="1687" rx="28" fill="#ffffff" stroke="#d9e2ef" stroke-width="2"/>
+<rect x="2231" y="2870" width="978" height="132" rx="26" fill="#178157" stroke="none" stroke-width="0"/>
+<rect x="2231" y="2954" width="978" height="48" fill="#178157"/>
+<text x="2256" y="2891" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="51" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">04</text>
+<text x="2351" y="2893" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="43" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">结果同步 · 清理 · 续接</text>
+<text x="2258" y="2954" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#f1f7ff" dominant-baseline="text-before-edge">按分支执行同步，保留每种广告的真实结果</text>
+<rect x="2260" y="3027" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="2260" y="3042" width="6" height="154" rx="3" fill="#178157"/>
+<text x="2283" y="3048" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">分别记录插屏与激励结果</text>
+<text x="2283" y="3106" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">真实展示才确认成功；符合单类型通过规则时可计为聚合通过，另一</text>
+<text x="2283" y="3146" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">类型仍保留未验证/失败。</text>
+<rect x="2260" y="3231" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="2260" y="3246" width="6" height="154" rx="3" fill="#178157"/>
+<text x="2283" y="3252" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">确认清理当前应用与监听</text>
+<text x="2283" y="3310" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">检查目标进程是否停止；清理未确认不得直接作为正常收尾继续。设</text>
+<text x="2283" y="3350" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">备或网络环境异常可暂停队列。</text>
+<rect x="2260" y="3435" width="920" height="224" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="2260" y="3450" width="6" height="194" rx="3" fill="#178157"/>
+<text x="2283" y="3456" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">成功结果路径</text>
+<text x="2283" y="3496" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">成功路径的同步顺序</text>
+<text x="2283" y="3554" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">确认清理 → 保存成功报告 → 写Google表格结果 → 写Asana成功评论</text>
+<text x="2283" y="3594" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">；聚合通过不等于动作适配通过。</text>
+<rect x="2260" y="3679" width="920" height="224" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="2260" y="3694" width="6" height="194" rx="3" fill="#a96407"/>
+<text x="2283" y="3700" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">其他业务结果路径</text>
+<text x="2283" y="3740" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">后台业务终态按对应接口处理</text>
+<text x="2283" y="3798" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">按原因写备注、保留或清理参数；加黑另写具体理由并关闭A2；Goo</text>
+<text x="2283" y="3838" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">gle登录人工检查只写Asana。</text>
+<rect x="2260" y="3923" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="2260" y="3938" width="6" height="154" rx="3" fill="#178157"/>
+<text x="2283" y="3944" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">Asana：字段、现象与本轮结论</text>
+<text x="2283" y="4002" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">描述和状态评论保存对应事实；人工检查写“具体现象＋人工检查”，</text>
+<text x="2283" y="4042" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">历史记录保留。</text>
+<rect x="2260" y="4127" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="2260" y="4142" width="6" height="154" rx="3" fill="#178157"/>
+<text x="2283" y="4148" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">Google表格：定位当天聚合记录</text>
+<text x="2283" y="4206" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">按包名＋负责人＋聚合日期匹配唯一行，再写结果与备注；不误写历</text>
+<text x="2283" y="4246" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">史行或动作字段。同步失败单独记录。</text>
+<rect x="2260" y="4331" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="2260" y="4346" width="6" height="154" rx="3" fill="#178157"/>
+<text x="2283" y="4352" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">队列与断点收尾</text>
+<text x="2283" y="4410" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">更新进度/结果；符合条件继续下一包；可恢复步骤保存断点，严重</text>
+<text x="2283" y="4450" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">基础设施异常安全停止。</text>
+<polyline points="2720.0,3213 2720.0,3229" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,3229 2712.1596915660402,3216.2121321691075 2727.8403084339598,3216.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,3417 2720.0,3433" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,3433 2712.1596915660402,3420.2121321691075 2727.8403084339598,3420.2121321691075" fill="#9eafc2"/>
+<polyline points="2720.0,3664 3194,3664 3194,4324 2720.0,4324 2720.0,4329" fill="none" stroke="#178157" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="2720.0,4329 2712.1596915660402,4316.2121321691075 2727.8403084339598,4316.2121321691075" fill="#178157"/>
+<polyline points="2260,3323.0 2246,3323.0 2246,3791.0 2258,3791.0" fill="none" stroke="#a96407" stroke-width="3" stroke-linejoin="round" stroke-dasharray="12 10"/>
+<polygon points="2258,3791.0 2245.2121321691075,3798.8403084339598 2245.2121321691075,3783.1596915660402" fill="#a96407"/>
+<rect x="1160" y="2869" width="980" height="1687" rx="28" fill="#ffffff" stroke="#d9e2ef" stroke-width="2"/>
+<rect x="1161" y="2870" width="978" height="132" rx="26" fill="#087f8c" stroke="none" stroke-width="0"/>
+<rect x="1161" y="2954" width="978" height="48" fill="#087f8c"/>
+<text x="1186" y="2891" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="51" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">05</text>
+<text x="1281" y="2893" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="43" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">日志归档 · 可选共享</text>
+<text x="1188" y="2954" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#f1f7ff" dominant-baseline="text-before-edge">日志贯穿执行；这里是落盘与样本汇集</text>
+<rect x="1190" y="3027" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="3042" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="3048" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">结构化报告贯穿整轮任务</text>
+<text x="1213" y="3106" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">记录规则版本、字段来源、阶段耗时、重试、运行异常、提交/回读</text>
+<text x="1213" y="3146" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">状态及分类型回放结果。</text>
+<rect x="1190" y="3231" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="3246" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="3252" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">原始Logcat独立于界面过滤</text>
+<text x="1213" y="3310" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">从取得目标UID且启动检测前，采集到报告结束；固定设备，保留中</text>
+<text x="1213" y="3350" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">断、缺口和截断状态。</text>
+<rect x="1190" y="3435" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="3450" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="3456" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">按日期与执行记录关联保存</text>
+<text x="1213" y="3514" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">报告：automation_reports/&lt;日期&gt;/*.json</text>
+<text x="1213" y="3554" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">原始日志：automation_logs/&lt;日期&gt;/*.logcat.log</text>
+<rect x="1190" y="3639" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="3654" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="3660" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">保留策略与完整性</text>
+<text x="1213" y="3718" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">默认原始日志保留14天；单轮20MiB，总量1GiB。中断最多限次恢复</text>
+<text x="1213" y="3758" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">；恢复不代表缺口已补齐。</text>
+<rect x="1190" y="3843" width="920" height="224" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="1190" y="3858" width="6" height="194" rx="3" fill="#a96407"/>
+<text x="1213" y="3864" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">启用后执行</text>
+<text x="1213" y="3904" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">可选：局域网日志接收端</text>
+<text x="1213" y="3962" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">默认关闭；启用后任务结束异步压缩上传报告＋UID日志，失败保留</text>
+<text x="1213" y="4002" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">缓存并退避重试，不阻塞适配。</text>
+<rect x="1190" y="4087" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="4102" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="4108" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">共享范围与接收去重</text>
+<text x="1213" y="4166" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">按客户端＋执行标识去重。APK、截图和配置快照当前不随日志自动</text>
+<text x="1213" y="4206" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">上传；本机日志仍保留。</text>
+<rect x="1190" y="4291" width="920" height="184" rx="18" fill="#edf9fa" stroke="#a6d6dc" stroke-width="2"/>
+<rect x="1190" y="4306" width="6" height="154" rx="3" fill="#087f8c"/>
+<text x="1213" y="4312" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">为复盘保留可追溯样本</text>
+<text x="1213" y="4370" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">完整、部分及缺失日志分别标记；原始证据与规则输出关联，不能用</text>
+<text x="1213" y="4410" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">检测结论冒充人工真值。</text>
+<polyline points="1650.0,3213 1650.0,3229" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,3229 1642.15969156604,3216.2121321691075 1657.84030843396,3216.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,3417 1650.0,3433" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,3433 1642.15969156604,3420.2121321691075 1657.84030843396,3420.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,3621 1650.0,3637" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,3637 1642.15969156604,3624.2121321691075 1657.84030843396,3624.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,4069 1650.0,4085" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,4085 1642.15969156604,4072.2121321691075 1657.84030843396,4072.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,4273 1650.0,4289" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,4289 1642.15969156604,4276.2121321691075 1657.84030843396,4276.2121321691075" fill="#9eafc2"/>
+<polyline points="1650.0,3828 2124,3828 2124,4284 1650.0,4284 1650.0,4289" fill="none" stroke="#087f8c" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="1650.0,4289 1642.15969156604,4276.2121321691075 1657.84030843396,4276.2121321691075" fill="#087f8c"/>
+<polyline points="1650.0,3825 1650.0,3841" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round" stroke-dasharray="12 10"/>
+<polygon points="1650.0,3841 1642.15969156604,3828.2121321691075 1657.84030843396,3828.2121321691075" fill="#9eafc2"/>
+<rect x="90" y="2869" width="980" height="1687" rx="28" fill="#ffffff" stroke="#d9e2ef" stroke-width="2"/>
+<rect x="91" y="2870" width="978" height="132" rx="26" fill="#a96407" stroke="none" stroke-width="0"/>
+<rect x="91" y="2954" width="978" height="48" fill="#a96407"/>
+<text x="116" y="2891" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="51" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">06</text>
+<text x="211" y="2893" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="43" font-weight="700" fill="#ffffff" dominant-baseline="text-before-edge">定期复盘 · 规则闭环</text>
+<text x="118" y="2954" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#f1f7ff" dominant-baseline="text-before-edge">已有诊断能力；复盘按人工计划触发</text>
+<rect x="120" y="3027" width="920" height="224" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="3042" width="6" height="194" rx="3" fill="#a96407"/>
+<text x="143" y="3048" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="25" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">人工触发</text>
+<text x="143" y="3088" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">人工定期触发复盘</text>
+<text x="143" y="3146" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">可安排每日看新增异常、每周看趋势；当前没有内置自动定时复盘，</text>
+<text x="143" y="3186" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">本图不代表已创建定时任务。</text>
+<rect x="120" y="3271" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="3286" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="143" y="3292" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">读取近期报告与对应原始日志</text>
+<text x="143" y="3350" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">使用“查看近7天异常”或诊断CLI，定位无效重试、采集中断、超时、</text>
+<text x="143" y="3390" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">旧结果反转及证据缺失。</text>
+<rect x="120" y="3475" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="3490" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="143" y="3496" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">交叉核对各系统与实际展示</text>
+<text x="143" y="3554" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">日志/报告 ↔ Asana最新结果 ↔ 必要的后台回读 ↔ Google表格，定位</text>
+<text x="143" y="3594" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">遗漏、误判和同步差异。</text>
+<rect x="120" y="3679" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="3694" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="143" y="3700" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">区分问题归属，再提炼共性</text>
+<text x="143" y="3758" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">工具提取/流程问题、注入插件问题、应用/SDK问题、网络/设备问题</text>
+<text x="143" y="3798" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">分别分析；先确认可复现证据。</text>
+<rect x="120" y="3883" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="3898" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="143" y="3904" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">新旧规则对照同一批保存样本</text>
+<text x="143" y="3962" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">比较参数覆盖、误判纠正、冲突与耗时；准确率需要独立人工标签，</text>
+<text x="143" y="4002" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">不能仅看提取数量。</text>
+<rect x="120" y="4087" width="920" height="184" rx="18" fill="#fff8eb" stroke="#e8cd97" stroke-width="2"/>
+<rect x="120" y="4102" width="6" height="154" rx="3" fill="#a96407"/>
+<text x="143" y="4108" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#a96407" dominant-baseline="text-before-edge">正反例回归 → 迭代文档与版本</text>
+<text x="143" y="4166" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">保留真实APK/日志正例及破坏调用链等反例；通过测试后记录变更</text>
+<text x="143" y="4206" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">与验证边界。</text>
+<rect x="120" y="4291" width="920" height="184" rx="18" fill="#edf8f2" stroke="#a4d5ba" stroke-width="2"/>
+<rect x="120" y="4306" width="6" height="154" rx="3" fill="#178157"/>
+<text x="143" y="4312" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="34" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">加载新版本 → 下一批实机验证</text>
+<text x="143" y="4370" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">按报告中的实际运行版本比较效果，确认提取、提交、回放整条链路</text>
+<text x="143" y="4410" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="29" font-weight="400" fill="#18283c" dominant-baseline="text-before-edge">，再进入下一轮复盘。</text>
+<polyline points="580.0,3253 580.0,3269" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,3269 572.1596915660401,3256.2121321691075 587.8403084339599,3256.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,3457 580.0,3473" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,3473 572.1596915660401,3460.2121321691075 587.8403084339599,3460.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,3661 580.0,3677" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,3677 572.1596915660401,3664.2121321691075 587.8403084339599,3664.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,3865 580.0,3881" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,3881 572.1596915660401,3868.2121321691075 587.8403084339599,3868.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,4069 580.0,4085" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,4085 572.1596915660401,4072.2121321691075 587.8403084339599,4072.2121321691075" fill="#9eafc2"/>
+<polyline points="580.0,4273 580.0,4289" fill="none" stroke="#9eafc2" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="580.0,4289 572.1596915660401,4276.2121321691075 587.8403084339599,4276.2121321691075" fill="#9eafc2"/>
+<polyline points="1079,455 1148,455" fill="none" stroke="#2563eb" stroke-width="7" stroke-linejoin="round"/>
+<polygon points="1148,455 1135.2121321691075,462.8403084339599 1135.2121321691075,447.1596915660401" fill="#2563eb"/>
+<polyline points="2149,455 2218,455" fill="none" stroke="#2563eb" stroke-width="7" stroke-linejoin="round"/>
+<polygon points="2218,455 2205.2121321691075,462.8403084339599 2205.2121321691075,447.1596915660401" fill="#2563eb"/>
+<polyline points="2720.0,2657 2720.0,2852" fill="none" stroke="#178157" stroke-width="7" stroke-linejoin="round"/>
+<polygon points="2720.0,2852 2712.1596915660402,2839.2121321691075 2727.8403084339598,2839.2121321691075" fill="#178157"/>
+<polyline points="2220,2934 2152,2934" fill="none" stroke="#087f8c" stroke-width="7" stroke-linejoin="round"/>
+<polygon points="2152,2934 2164.7878678308925,2926.1596915660402 2164.7878678308925,2941.8403084339598" fill="#087f8c"/>
+<polyline points="1150,2934 1082,2934" fill="none" stroke="#a96407" stroke-width="7" stroke-linejoin="round"/>
+<polygon points="1082,2934 1094.7878678308925,2926.1596915660402 1094.7878678308925,2941.8403084339598" fill="#a96407"/>
+<rect x="90" y="2695" width="2025" height="123" rx="20" fill="#e7f5f5" stroke="#a8d5d8" stroke-width="2"/>
+<text x="118" y="2712" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="31" font-weight="700" fill="#087f8c" dominant-baseline="text-before-edge">日志贯穿执行：建报告 → 启动前采集 → 检测 / 回放 → 任务结束归档</text>
+<text x="118" y="2761" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="28" font-weight="400" fill="#53667e" dominant-baseline="text-before-edge">身份、版本、阶段耗时、异常、参数来源、接口回执、展示证据与缺口均保留关联。</text>
+<polyline points="90,3159 35,3159 35,318 1650.0,318 1650.0,374" fill="none" stroke="#178157" stroke-width="4" stroke-linejoin="round" stroke-dasharray="12 10"/>
+<polygon points="1650.0,374 1642.15969156604,361.2121321691074 1657.84030843396,361.2121321691074" fill="#178157"/>
+<rect x="355" y="288" width="1190" height="58" rx="0" fill="#f4f7fb" stroke="none" stroke-width="0"/>
+<text x="375" y="301" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="30" font-weight="700" fill="#178157" dominant-baseline="text-before-edge">复盘 → 规则修复 → 回归验证 → 加载新版本 → 下一批实机验证</text>
+<text x="91" y="4603" font-family="STHeiti, Heiti SC, Arial Unicode MS, sans-serif" font-size="30" font-weight="700" fill="#18283c" dominant-baseline="text-before-edge">阅读顺序：①→②→③ ↓ ④→⑤→⑥；②③④持续产生日志，⑥形成迭代反馈。</text>
+<text x="91" y="4651" font-family="Arial Unicode MS, STHeiti, sans-serif" font-size="27" font-weight="400" fill="#53667e" dominant-baseline="text-before-edge">同列按条件执行，分支卡并非全部必经。复盘人工触发，日志共享默认关闭；聚合通过不代表动作完成。</text>
+</svg>

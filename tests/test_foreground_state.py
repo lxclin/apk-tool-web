@@ -237,3 +237,146 @@ def test_concrete_detection_failure_message(state, phrase):
     assert '前台状态未确认' not in message
     assert '暂不适配' not in message
     assert '闪退' not in message
+
+
+def foreign_then_target(occupier='com.sqh.market'):
+    """A live target whose foreground was taken by a third-party app."""
+    return {'confirmed': False, 'status': 'other_foreground', 'samples': [
+        {'status': 'other_foreground', 'source': 'activity', 'package': occupier,
+         'activity': '.scripts.maintenance.AppMaintenanceDemoActivity',
+         'pids': [8649], 'process_state': 'running'},
+        {'status': 'other_foreground', 'source': 'activity', 'package': occupier,
+         'activity': '.scripts.maintenance.AppMaintenanceDemoActivity',
+         'pids': [8649], 'process_state': 'running'},
+    ]}
+
+
+def test_live_target_behind_another_app_is_recoverable():
+    from foreground_state import needs_foreground_recovery
+    assert needs_foreground_recovery(foreign_then_target())
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda c: c.update(status='focus_unavailable'),
+    lambda c: c.update(confirmed=True, status='target_foreground'),
+    lambda c: c.update(samples=c['samples'][:1]),
+    lambda c: [s.update(pids=[], process_state='not_observed') for s in c['samples']],
+    lambda c: [s.update(package='com.android.permissioncontroller') for s in c['samples']],
+    lambda c: [s.update(package='com.google.android.permissioncontroller') for s in c['samples']],
+])
+def test_recovery_is_refused_for_missing_process_or_permission_dialogs(mutate):
+    from foreground_state import needs_foreground_recovery
+    check = foreign_then_target()
+    mutate(check)
+    assert not needs_foreground_recovery(check)
+
+
+def test_recovery_reopens_once_and_keeps_the_collected_detection():
+    from foreground_state import restore_foreground
+    opens, probes, events = [], [], []
+    result = restore_foreground(
+        foreign_then_target(),
+        open_target=lambda: opens.append('monkey'),
+        probe=lambda: (probes.append('probe') or {
+            'confirmed': True, 'status': 'target_foreground', 'samples': [
+                {'status': 'target_foreground', 'source': 'activity', 'package': PACKAGE,
+                 'pids': [8649], 'process_state': 'running'}]}),
+        on_attempt=lambda attempt, status, check, error: events.append((attempt, status)),
+    )
+    assert result['confirmed'] and opens == ['monkey'] and len(probes) == 1
+    assert events == [(1, 'recovered')]
+
+
+def test_recovery_stops_after_two_attempts_and_reports_the_last_check():
+    from foreground_state import restore_foreground
+    opens, events = [], []
+    result = restore_foreground(
+        foreign_then_target(),
+        open_target=lambda: opens.append('monkey'),
+        probe=lambda: foreign_then_target(),
+        on_attempt=lambda attempt, status, check, error: events.append((attempt, status)),
+    )
+    assert not result['confirmed'] and opens == ['monkey', 'monkey']
+    assert events == [(1, 'retry'), (2, 'retry')]
+
+
+def test_recovery_never_reopens_when_the_process_is_gone_or_cancelled():
+    from foreground_state import restore_foreground
+    opens = []
+    gone = foreign_then_target()
+    for sample in gone['samples']:
+        sample.update(pids=[], process_state='not_observed')
+    assert restore_foreground(gone, open_target=lambda: opens.append('monkey'),
+                              probe=lambda: foreign_then_target()) is gone
+    stop = threading.Event(); stop.set()
+    cancelled = foreign_then_target()
+    assert restore_foreground(cancelled, open_target=lambda: opens.append('monkey'),
+                              probe=lambda: foreign_then_target(), stop_event=stop) is cancelled
+    assert opens == []
+
+
+def test_recovery_tolerates_a_failed_reopen_without_tapping_foreign_ui():
+    from foreground_state import restore_foreground
+    events = []
+    def boom():
+        raise OSError('adb disconnected')
+    check = foreign_then_target()
+    result = restore_foreground(check, open_target=boom,
+                                probe=lambda: pytest.fail('must not probe after a failed reopen'),
+                                on_attempt=lambda attempt, status, current, error: events.append(status))
+    assert result is check and events == ['failed']
+
+
+def test_foreground_steal_by_live_third_party_app_is_recovered_inline():
+    app = app_for_review()
+    app._safe_after = lambda _delay, callback, *args: callback(*args)
+    app._automation_log = Mock()
+    app._automation_run_command_with_retry_sync = Mock()
+    stolen = {'confirmed': False, 'status': 'other_foreground', 'samples': [
+        {'source': 'activity', 'package': 'com.sqh.market', 'pids': [8649], 'process_state': 'running'}] * 2}
+    recovered = {'confirmed': True, 'status': 'target_foreground', 'samples': [
+        {'source': 'activity', 'package': PACKAGE, 'pids': [8649], 'process_state': 'running'}] * 2}
+    with patch('gui.probe_foreground_state', side_effect=[stolen, recovered]) as probe, \
+         patch('gui.probe_network_dialog', return_value={'confirmed': False, 'status': 'no_blocking_network_dialog'}), \
+         patch('gui.fetch_google_play_install_count', return_value={'ok': True, 'installs': 1000, 'display': '1k+'}):
+        result = app._automation_apply_suspected_white_package_rule_sync(empty_detection())
+    assert result['code'] != REVIEW_CODE
+    assert probe.call_count == 2
+    app._automation_run_command_with_retry_sync.assert_called_once()
+    events = [call.args[0] for call in app._automation_report_event.call_args_list]
+    assert 'foreground_recovery' in events
+    assert result['fields']['_foreground_state']['status'] == 'target_foreground'
+
+
+def permission_prompt(pids=(8649,)):
+    return {'confirmed': False, 'status': 'other_foreground', 'samples': [
+        {'source': 'activity', 'package': 'com.android.permissioncontroller',
+         'activity': 'GrantPermissionsActivity', 'pids': list(pids),
+         'process_state': 'running' if pids else 'not_observed'}] * 2}
+
+
+def test_notification_prompt_is_dismissed_once_before_the_review_round():
+    app = app_for_review()
+    app._safe_after = lambda _delay, callback, *args: callback(*args)
+    app._automation_log = Mock()
+    app._cached_uid = '10372'
+    recovered = {'confirmed': True, 'status': 'target_foreground', 'samples': [
+        {'source': 'activity', 'package': PACKAGE, 'pids': [8649], 'process_state': 'running'}] * 2}
+    with patch('gui.probe_foreground_state', side_effect=[permission_prompt(), recovered]) as probe, \
+         patch('adb_pusher.retry_owned_notification_permission',
+               return_value={'dismissed': True, 'code': 'NOTIFICATION_PERMISSION_DISMISSED'}) as dismiss, \
+         patch('gui.probe_network_dialog', return_value={'confirmed': False, 'status': 'no_blocking_network_dialog'}), \
+         patch('gui.fetch_google_play_install_count', return_value={'ok': True, 'installs': 1000, 'display': '1k+'}):
+        result = app._automation_apply_suspected_white_package_rule_sync(empty_detection())
+    assert result['code'] != REVIEW_CODE
+    assert dismiss.call_count == 1 and probe.call_count == 2
+    stages = [call.args[0] for call in app._automation_report_event.call_args_list]
+    assert 'permission_dialog_recovery' in stages and 'permission_dialog_recheck' in stages
+
+
+def test_foreign_app_prompt_is_not_treated_as_a_permission_dialog():
+    from foreground_state import permission_dialog_blocking
+    assert not permission_dialog_blocking(foreign_then_target())
+    assert permission_dialog_blocking(permission_prompt())
+    gone = permission_prompt(pids=())
+    assert not permission_dialog_blocking(dict(gone, confirmed=True))

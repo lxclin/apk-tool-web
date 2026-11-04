@@ -121,3 +121,60 @@ def test_empty_log_snapshot_only_yields_pending_presets_not_completed_platform()
     assert f['_topon_presets_pending_validation']
     assert not build_aggregation_assessment(f)['auto_submit']
     assert detection_field_issue(f)[0]=='AGGREGATION_RESULT_INCOMPLETE'
+
+
+THINKUP_MANIFEST = MANIFEST.replace('com.secmtp.sdk.core.api.ATInitializationProvider',
+                                    'com.thinkup.core.api.TUInitializationProvider')
+
+
+@pytest.mark.parametrize('provider,sdk', [(True, True), (True, False), (False, True), (False, False)])
+def test_thinkup_requires_both_target_manifest_provider_and_sdk(tmp_path, provider, sdk):
+    p = tmp_path/'thinkup.apk'
+    with zipfile.ZipFile(p, 'w') as z:
+        z.writestr('classes.dex', b'dex\nLcom/thinkup/core/api/TUSDK;' if sdk else b'dex\nunrelated')
+    manifest = THINKUP_MANIFEST if provider else 'A: package="com.example.game"'
+    evidence = inspect_apk(p, manifest, 'com.example.game')
+    assert evidence['thinkup'] is (provider and sdk)
+    assert not evidence['topon_new'] and not evidence['presets']
+
+
+@pytest.mark.parametrize('detector_seen', [True, False])
+def test_installed_thinkup_hint_alone_never_creates_ids_or_success(tmp_path, detector_seen):
+    from topon_config import should_probe_topon_config
+    _CACHE.clear()
+    p = tmp_path/'thinkup.apk'
+    with zipfile.ZipFile(p, 'w') as z:
+        z.writestr('classes2.dex', b'dex\nLcom/thinkup/core/api/TUSDK;')
+    def run(args, **kwargs):
+        if 'packages' in args: out = 'package:com.example.game uid:10001\n'
+        elif 'path' in args: out = 'package:/data/app/thinkup/base.apk\n'
+        elif 'stat' in args: out = str(p.stat().st_size)
+        elif 'get-serialno' in args: out = 'device'
+        elif 'pull' in args: shutil.copyfile(p, args[-1]); out = ''
+        else: pytest.fail(str(args))
+        return SimpleNamespace(returncode=0, stdout=out)
+    f = {'最终判断': '未检测到主要聚合平台', '_autodetector_result_seen': detector_seen,
+         '初始Activity': 'com.example.Main', '应用类型': 'Native', '_google_play_installs': 1000}
+    probe_installed_apk(f, 'adb', '10001', runner=run,
+                        manifest_reader=Mock(return_value={'ok': True, 'text': THINKUP_MANIFEST}))
+    assert f['_topon_sdk_candidate'] and f['_topon_sdk_family'] == 'thinkup'
+    assert f['_apk_probe_without_detection'] is not detector_seen
+    assert should_probe_topon_config(f) is detector_seen
+    assert f['最终判断'] == '未检测到主要聚合平台'
+    assert not f.get('插屏聚合id') and not f.get('激励视频聚合id')
+    assert not non_game_empty_backend_note(f)
+    assert not build_aggregation_assessment(f)['auto_submit']
+    from automation_adaptation import format_detection_review_evidence
+    text = format_detection_review_evidence(f)
+    assert 'TopOn/ThinkUp Provider' in text
+    assert 'com.secmtp.sdk' not in text
+
+
+def test_both_topon_families_remain_hints_without_choosing_app_scope(tmp_path):
+    p = tmp_path/'both.apk'
+    with zipfile.ZipFile(p, 'w') as z:
+        z.writestr('classes.dex', b'dex\nLcom/thinkup/core/api/TUSDK;\nLcom/secmtp/sdk/core/api/ATSDK;')
+    manifest = THINKUP_MANIFEST + '\n' + MANIFEST
+    e = inspect_apk(p, manifest, 'com.example.game')
+    assert e['thinkup'] and e['topon_new']
+    assert e['presets'] is None

@@ -3,8 +3,10 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 import math
 import re
+from datetime import datetime
 
 from mediation_events import parse_mediation_event
+from replay_callbacks import parse_unified_callback
 
 HEADER = re.compile(r'^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+(\d+)\s+\d+\s+[VDIWEF]\s')
 
@@ -16,14 +18,45 @@ class DisplayObservations:
     The archive owns package/device attribution; callers freeze a copy before
     formal replay, so future rounds never mutate this earlier evidence.
     """
-    def __init__(self):
+    def __init__(self, *, allow_loaded_anchor=False):
         self.attempts = OrderedDict()
+        self.allow_loaded_anchor = allow_loaded_anchor
         self.displays = deque(maxlen=64)
+        self._started = {}
+        self._legacy = OrderedDict()
 
     def feed(self, line):
-        if 'ZGSDK.mediationEvent:' not in line:
+        if 'ZGSDK.mediationEvent:' not in line and 'unifiedAd =' not in line:
             return
         header = HEADER.match(line)
+        callback = parse_unified_callback(line)
+        if header and callback:
+            # Older LevelPlay plugins lack session JSON. Require the typed
+            # loaded and displayed objects to share an auction, PID and unit.
+            auction = callback.get('auction_id') or callback.get('ad_id')
+            if not auction:
+                return
+            key = (header[2], callback['platform'], callback['adType'], callback['adUnitId'], auction)
+            if callback['status'] == 'load_success':
+                self._legacy[key] = header[1]
+                while len(self._legacy) > 256:
+                    self._legacy.popitem(last=False)
+            elif callback['status'] == 'display_success':
+                start = self._legacy.pop(key, None)
+                try:
+                    seconds = (datetime.strptime('2000-'+header[1], '%Y-%m-%d %H:%M:%S.%f') - datetime.strptime('2000-'+start, '%Y-%m-%d %H:%M:%S.%f')).total_seconds()
+                except (ValueError, TypeError):
+                    return
+                if not 0 <= seconds <= 120:
+                    return
+                platform = {'LEVEL_PLAY':'levelplay', 'IRON_SOURCE':'ironsource'}.get(callback['platform'], callback['platform'].lower())
+                self.displays.append({'timestamp':header[1], 'started_at':start, 'pid':header[2],
+                    'platform':platform, 'ad_type':'rewarded' if callback['adType'] == 'reward' else callback['adType'],
+                    'ad_unit_id':callback['adUnitId'], 'session_id':auction,
+                    'evidence':'same-auction typed load/display callback chain'})
+            elif callback['status'] == 'closed':
+                self._legacy.pop(key, None)
+            return
         event = parse_mediation_event(line)
         if not header or not event:
             return
@@ -38,18 +71,31 @@ class DisplayObservations:
         if status == 'load_start':
             self.attempts.pop(key, None)
             self.attempts[key] = status
+            self._started[key] = header[1]
             while len(self.attempts) > 256:
-                self.attempts.popitem(last=False)
+                old, _ = self.attempts.popitem(last=False)
+                self._started.pop(old, None)
             return
         previous = self.attempts.get(key)
+        # A current-device manual check may begin after load_start rolled out
+        # of logcat. Still require fresh same-session load_success, display_start
+        # and display_success; an isolated historical display never qualifies.
+        if self.allow_loaded_anchor and status == 'load_success' and previous is None:
+            self.attempts[key] = status
+            self._started[key] = header[1]
+            while len(self.attempts) > 256:
+                old, _ = self.attempts.popitem(last=False)
+                self._started.pop(old, None)
+            return
         expected = {'load_start':'load_success','load_success':'display_start','display_start':'display_success'}
         if status != expected.get(previous):
             if status in {'load_failed','display_failed','mediation_call_failed','closed'}:
                 self.attempts.pop(key,None)
+                self._started.pop(key,None)
             return
         self.attempts[key] = status
         if status == 'display_success':
-            self.displays.append({'timestamp':header[1], 'pid':header[2], 'platform':platform,
+            self.displays.append({'timestamp':header[1], 'started_at':self._started.pop(key, header[1]), 'pid':header[2], 'platform':platform,
                                   'ad_type':kind, 'ad_unit_id':unit, 'session_id':sid,
                                   'evidence':'complete SDK load/display callback chain'})
             self.attempts.pop(key,None)
@@ -80,6 +126,19 @@ def _seconds(value):
         return round(number,3) if math.isfinite(number) and number >= 0 else None
     except (TypeError,ValueError):
         return None
+
+
+def replay_progress_lines(result):
+    """Explain a bounded observation and a service warning independently of success."""
+    lines = []
+    end = result.get('early_single_format_no_progress') or {}
+    if end.get('current_main_pid_verified'):
+        lines.append('本轮有界观察结束：已有一类广告真实展示，另一类持续未发起请求，仍未验证；保留当前参数')
+    for row in (result.get('close_service_diagnostics') or [])[:4]:
+        codes = ', '.join(str(c) for c in (row.get('http_statuses') or []) if isinstance(c,int) and 500 <= c < 600)
+        if codes and row.get('error_count'):
+            lines.append(f"关闭坐标接口告警：HTTP {codes}，同一已展示广告进程记录{row['error_count']}次；请检查插件请求和服务链路")
+    return lines
 
 
 def replay_timing_lines(result):

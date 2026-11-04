@@ -9,6 +9,7 @@ from automation_timing import ElapsedBudget
 from crash_rules import classify_crash_log
 from foreground_state import read_foreground_sample
 from log_transport import redact_text
+from device_operation_audit import recent_stop_match
 
 LAUNCH_FAILURE_CODES = frozenset({'APP_LAUNCH_NOT_CONFIRMED', 'APP_EXITED_DURING_AUTOMATION',
                                   'AGGREGATION_RESTART_FAILED'})
@@ -49,7 +50,7 @@ def _owned_system_message(tag, message, package):
     target = re.escape(package) + r'(?::[\w.]+)?(?![\w.])'
     if tag == 'am_proc_start':
         return bool(re.match(rf'\[\s*\d+,\s*\d+,\s*\d+,\s*{target}\s*,', message))
-    if tag in {'am_crash', 'am_anr', 'am_proc_died'}:
+    if tag in {'am_crash', 'am_anr', 'am_proc_died', 'am_kill'}:
         return bool(re.match(rf'\[\s*\d+,\s*\d+,\s*{target}\s*[,\]]', message))
     if tag in {'ActivityManager', 'ActivityTaskManager'}:
         message = re.sub(r'\b(?:https?|intent|market)://\S+', '', message)
@@ -129,10 +130,30 @@ def scoped_startup_evidence(raw, package, *, lower, upper, verified, known_pids=
     return {}
 
 
+def forced_stop_evidence(records, package):
+    """A preparation stop before a later start cannot explain the later exit."""
+    starts = [r['timestamp'] for r in records if r['tag'] == 'am_proc_start']
+    candidates = [r for r in records if (
+        r['tag'] in {'ActivityManager', 'ActivityTaskManager'}
+        and re.match(r'Force stopping\s+'+re.escape(package)+r'(?:\s|$)', r['message'])) or (
+        r['tag'] == 'am_kill' and re.match(r'\[\s*\d+,\s*\d+,\s*'+re.escape(package)+r'\s*,', r['message'])
+        and 'stop ' in r['message'] and 'due to' in r['message'])]
+    if not candidates:
+        return None
+    row = max(candidates, key=lambda r:r['timestamp'])
+    if starts and max(starts) >= row['timestamp']:
+        return None
+    evidence = {'at_device_unix':row['timestamp'], 'message':row['message']}
+    caller = re.search(r'\bfrom pid\s+(\d+)\b', row['message'])
+    if caller:
+        evidence['caller_pid'] = int(caller[1])
+    return evidence
+
+
 def collect_launch_failure_diagnostics(adb, package, *, started_at=None, attempts=(),
                                        device_serial=None, stop_event=None,
-                                       runner=subprocess.run, clock=time.monotonic, wall_clock=time.time):
-    timer = ElapsedBudget(10, clock=clock, wall_clock=wall_clock)
+                                       runner=subprocess.run, clock=time.monotonic, wall_clock=time.time, budget_seconds=10):
+    timer = ElapsedBudget(min(10, max(0, float(budget_seconds))), clock=clock, wall_clock=wall_clock)
     result = {'status': 'collected', 'package_name': package, 'reason_code': 'UNKNOWN',
               'reason': '尚未取得可确认的启动失败原因', 'queries': [], 'system_events': [],
               'launch_attempts': list(attempts)[-8:], 'time_verified': False,
@@ -202,7 +223,7 @@ def collect_launch_failure_diagnostics(adb, package, *, started_at=None, attempt
     lower = started_at + (device_now + 1 - before) if verified else (device_now or 0) - 120
     logs = query(['logcat', '-v', 'epoch', '-b', 'system', '-b', 'events', '-b', 'crash', '-d', '-t', '300',
                   'ActivityManager:I', 'ActivityTaskManager:I', 'AndroidRuntime:E', 'libc:F', 'DEBUG:F',
-                  'am_proc_start:I', 'am_proc_died:I', 'am_crash:I', 'am_anr:I', '*:S'], 'target_system_events', 2.5)
+                  'am_proc_start:I', 'am_proc_died:I', 'am_kill:I', 'am_crash:I', 'am_anr:I', '*:S'], 'target_system_events', 2.5)
     if logs and logs.returncode == 0 and device_now is not None:
         upper = device_now + 1 + max(0, wall_clock() - before)
         result['time_window'] = {'device_epoch_start': lower, 'device_epoch_end': upper,
@@ -254,12 +275,30 @@ def collect_launch_failure_diagnostics(adb, package, *, started_at=None, attempt
         result.update(reason_code='SYSTEM_START_BLOCKED', reason='系统记录到启动被阻止或进程创建失败')
     elif 'COMMAND_TIMEOUT' in findings:
         result.update(reason_code='COMMAND_TIMEOUT', reason='启动命令超时，未确认应用是否成功进入前台')
+    elif verified and forced_stop_evidence(result['system_events'], package):
+        forced = forced_stop_evidence(result['system_events'], package)
+        result['forced_stop'] = forced
+        result.update(reason_code='SYSTEM_FORCE_STOP', reason='本轮系统确认应用被强制停止，未发现崩溃证据；发起来源未确认')
+        matched = recent_stop_match(package, device_serial,
+            forced['at_device_unix']-(device_now-before), not_before=started_at)
+        if matched:
+            result['tool_operation_match'] = matched
+            result['reason'] = '本轮系统确认应用被强制停止；同期工具记录：' + matched['reason'] + '（时间关联，非调用身份确认）'
     elif verified:
         starts = {r['subject_pid']: r['timestamp'] for r in result['system_events']
                   if r['tag'] == 'am_proc_start' and r.get('subject_pid')}
         if any(r['tag'] == 'am_proc_died' and r.get('subject_pid') in starts
                and r['timestamp'] >= starts[r['subject_pid']] for r in result['system_events']):
             result.update(reason_code='PROCESS_EXIT_WITHOUT_CRASH', reason='本轮目标进程启动后退出，未取得明确崩溃堆栈')
+    if result['reason_code'] == 'UNKNOWN' and result.get('process_state') == 'not_observed':
+        from permission_recovery import CONTROLLERS
+        focus = result.get('foreground') or {}
+        if focus.get('status') == 'other_foreground' and focus.get('package') == 'com.android.vending':
+            result.update(reason_code='PLAY_STORE_FOREGROUND',
+                          reason='启动检查时显示Google Play页面，未观察到目标进程；尚未确认页面切换原因')
+        elif focus.get('status') == 'other_foreground' and focus.get('package') in CONTROLLERS:
+            result.update(reason_code='SYSTEM_DIALOG_FOREGROUND',
+                          reason='启动检查时系统权限页面占用前台，未观察到目标进程；弹窗归属需另行核验')
     result['timing'] = timer.snapshot()
     if result['status'] != 'cancelled' and (not result['time_verified'] or any(q.get('error_type') for q in result['queries'])):
         result['status'] = 'partial'
@@ -285,4 +324,7 @@ def format_launch_diagnostics(result):
         lines.append(label + '：\n' + '\n'.join(e['message'] for e in result['system_events'][-4:]))
     if result.get('startup_evidence'):
         lines.append('本轮启动线索：\n' + '\n'.join(result['startup_evidence'].get('evidence', [])))
+    if result.get('tool_operation_match'):
+        match = result['tool_operation_match']
+        lines.append('同期工具操作来源：' + match['source'] + '；本地审计ID：' + match['id'])
     return '\n'.join(lines)

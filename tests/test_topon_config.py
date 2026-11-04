@@ -456,3 +456,97 @@ def test_secmtp_layout_resolves_with_existing_strict_strategy_parser(database):
     assert any(c[-1].endswith('/databases/secmtp.db') for c in calls)
     assert 'secmtp_place_data_tkv' in f['广告ID来源详情']['插屏聚合id']['path']
     assert not f.get('_topon_presets_pending_validation')
+
+
+def test_direct_read_works_without_run_as_or_su_and_stays_package_scoped(database):
+    calls = []
+    def direct(args, **kwargs):
+        calls.append(args)
+        if 'packages' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.example.game uid:10001\n')
+        assert args[1:3] == ['exec-out', 'head']
+        assert kwargs['text'] is False and 0 < kwargs['timeout'] <= 2
+        path = args[-1]
+        assert path.startswith('/data/user/0/com.example.game/')
+        if path.endswith('/thinkup.db'):
+            data = database
+        elif path.endswith('.kva'):
+            data = snapshot()
+        else:
+            data = strategy(3 if path.endswith('a'*32) else 1)
+        return SimpleNamespace(returncode=0, stdout=data)
+    f = supplement_topon_config(fields(), 'adb', '10001', runner=direct)
+    assert f['插屏聚合id'] == 'ninter01' and f['激励视频聚合id'] == 'nreward1'
+    assert f['_topon_config_read_mode'] == 'direct'
+    assert len(calls) == 5  # UID, database, index and two live strategies.
+
+
+@pytest.mark.parametrize('failure', [
+    (1, b''), (0, b'head: Permission denied'),
+    (0, b'/system/bin/sh: head: not found'), (0, b'not a database'),
+])
+def test_direct_read_failure_retains_legacy_permission_fallback(database, failure):
+    legacy, calls = device_runner(database)
+    def denied(args, **kwargs):
+        if args[1:3] == ['exec-out', 'head']:
+            calls.append(args)
+            return SimpleNamespace(returncode=failure[0], stdout=failure[1])
+        return legacy(args, **kwargs)
+    f = supplement_topon_config(fields(), 'adb', '10001', runner=denied)
+    assert f['插屏聚合id'] == 'ninter01' and f['激励视频聚合id'] == 'nreward1'
+    assert f['_topon_config_read_mode'] == 'su-0'
+    assert sum(c[1:3] == ['exec-out', 'head'] for c in calls) == 1
+
+
+@pytest.mark.parametrize('family', ['thinkup', 'secmtp'])
+def test_apk_family_hint_avoids_reading_other_sdk_database(database, family):
+    run, calls = device_runner(database)
+    f = fields(); f.update(_topon_sdk_candidate=True, _topon_sdk_family=family)
+    supplement_topon_config(f, 'adb', '10001', runner=run)
+    databases = [c[-1] for c in calls if c[-1].endswith('.db')]
+    assert databases == [f'/data/user/0/com.example.game/databases/{family}.db']
+    assert f'/{family}_place_data_tkv' in f['广告ID来源详情']['插屏聚合id']['path']
+
+
+def test_missing_preferred_database_never_mixes_family_index(database):
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        if 'packages' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.example.game uid:10001\n')
+        path = args[-1]
+        if args[1:3] != ['exec-out', 'head'] or path.endswith('/thinkup.db'):
+            return SimpleNamespace(returncode=1, stdout=b'')
+        assert path.endswith('/secmtp.db') or '/secmtp_place_data_tkv' in path
+        raw = database if path.endswith('.db') else snapshot() if path.endswith('.kva') else strategy(3 if path.endswith('a'*32) else 1)
+        return SimpleNamespace(returncode=0, stdout=raw)
+    f = fields(); f.update(_topon_sdk_candidate=True, _topon_sdk_family='thinkup')
+    supplement_topon_config(f, 'adb', '10001', runner=run)
+    assert f['插屏聚合id'] == 'ninter01' and f['激励视频聚合id'] == 'nreward1'
+    assert not any('thinkup_place_data_tkv' in str(c) for c in calls)
+
+
+def test_direct_read_respects_android_user_in_uid(database):
+    legacy, calls = device_runner(database)
+    def work_profile(args, **kwargs):
+        if 'packages' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.example.game uid:1010001\n')
+        assert '/data/user/10/com.example.game/' in args[-1]
+        return legacy(args, **kwargs)
+    f = supplement_topon_config(fields(), 'adb', '1010001', runner=work_profile)
+    assert f['_topon_config_read_mode'] == 'direct'
+    assert f['激励视频聚合id'] == 'nreward1'
+
+
+def test_completed_thinkup_hint_can_recover_but_no_detector_round_cannot(database):
+    from topon_config import should_probe_topon_config
+    f = unknown_fields(False)
+    f.update(_topon_sdk_candidate=True, _topon_sdk_family='thinkup', _apk_probe_without_detection=False)
+    run, _ = device_runner(database)
+    supplement_topon_config(f, 'adb', '10001', runner=run)
+    assert f['_aggregation_platform_corrected'] == 'unknown_to_topon_config'
+    assert build_backend_submission_payload(f, 'com.example.game')['aggr_chaping_id'] == 'ninter01'
+    pending = dict(f, 最终判断='', 插屏聚合id='', 激励视频聚合id='', _apk_probe_without_detection=True)
+    assert not should_probe_topon_config(pending)
+    supplement_topon_config(pending, 'adb', '10001', runner=lambda *a, **k: pytest.fail('no detection'))
+    assert not pending['插屏聚合id'] and not pending['激励视频聚合id']

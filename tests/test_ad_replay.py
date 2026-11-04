@@ -1,7 +1,8 @@
 import io
 import json
 import threading
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -961,3 +962,53 @@ def test_tradplus_requires_actual_display_for_all_configured_ad_types():
     evaluator.feed('ZGSDK.mediationEvent: {"status":"display_success","platform":"TradPlus","adUnitId":"tp-reward","adType":"reward"}')
     assert evaluator.complete
     assert evaluator.result()["code"] == "AGGREGATION_REPLAY_SUCCESS"
+
+
+def test_replay_reclaims_foreground_for_a_live_target(monkeypatch):
+    import io, ad_replay
+    monkeypatch.setattr(ad_replay, 'FOREGROUND_WATCH_FIRST_CHECK_SECONDS', 0)
+    monkeypatch.setattr(ad_replay, 'FOREGROUND_WATCH_INTERVAL_SECONDS', 0)
+    monkeypatch.setattr(ad_replay, 'REPLAY_TERMINAL_FAILURE_GRACE_SECONDS', 0)
+    process = MagicMock()
+    process.stdout = io.StringIO(
+        'ZGSDK.mediationEvent: {"status":"load_failed","adUnitId":"inter-1",'
+        '"adType":"interstitial","errorMessage":"No fill.","errorCode":3}\n')
+    process.poll.return_value = None
+    monkeypatch.setattr(ad_replay, 'start_logcat_stream', lambda *a: process)
+    monkeypatch.setattr(ad_replay, 'stop_logcat_stream', Mock())
+    monkeypatch.setattr(ad_replay, 'force_stop_app', lambda *a: (True, 'ok'))
+    monkeypatch.setattr(ad_replay, 'PackageRuntimeMonitor', Mock(
+        return_value=Mock(poll=Mock(return_value={'ok': True}))))
+    monkeypatch.setattr(ad_replay.subprocess, 'run', lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout='', stderr=''))
+    focus = Mock(return_value={'recovered': True,
+                               'message': '前台被其他应用占用，已拉回目标应用继续监听'})
+    progress = []
+    result = run_ad_replay_check(
+        'com.demo', '10250', ReplayExpectation.from_values('inter-1', '', 'AdMob聚合'),
+        timeout_seconds=300, restore_foreground_focus=focus, on_progress=progress.append)
+    assert focus.call_count == 1
+    assert '已拉回目标应用继续监听' in ' '.join(progress)
+    assert result['code'] == 'REPLAY_TIMEOUT'
+
+
+def test_replay_without_focus_watchdog_never_probes(monkeypatch):
+    import io, ad_replay
+    calls = []
+    process = MagicMock()
+    process.stdout = io.StringIO(
+        'ZGSDK.mediationEvent: {"status":"load_failed","adUnitId":"inter-1",'
+        '"adType":"interstitial","errorMessage":"No fill.","errorCode":3}\n')
+    process.poll.return_value = None
+    monkeypatch.setattr(ad_replay, 'start_logcat_stream', lambda *a: process)
+    monkeypatch.setattr(ad_replay, 'stop_logcat_stream', Mock())
+    monkeypatch.setattr(ad_replay, 'force_stop_app', lambda *a: (True, 'ok'))
+    monkeypatch.setattr(ad_replay, 'PackageRuntimeMonitor', Mock(
+        return_value=Mock(poll=Mock(return_value={'ok': True}))))
+    monkeypatch.setattr(ad_replay.subprocess, 'run', lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout='', stderr=''))
+    monkeypatch.setattr(ad_replay, 'REPLAY_TERMINAL_FAILURE_GRACE_SECONDS', 0)
+    result = run_ad_replay_check(
+        'com.demo', '10250', ReplayExpectation.from_values('inter-1', '', 'AdMob聚合'),
+        timeout_seconds=300)
+    assert calls == [] and result['code'] == 'REPLAY_TIMEOUT'
