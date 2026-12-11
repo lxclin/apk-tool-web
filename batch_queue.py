@@ -5,11 +5,16 @@ callbacks through ``host``. External services and the clock are injected at
 start, so queue policies can be tested without a phone or a desktop window.
 This extraction preserves the checkpoint shape and existing business rules.
 """
+from automation_errors import TOOL_ERROR_CODE, execution_error_message
 from collections import deque
 from dataclasses import dataclass, is_dataclass, replace
 from typing import Any, Callable, Sequence
 
-from batch_progress import BatchProgress, adaptation_outcome
+from batch_progress import BatchProgress, PARAMETER_RETRY_LIMIT, adaptation_outcome
+from replay_reporting import FULL_REPLAY_LABEL, PARTIAL_REPLAY_LABEL
+
+
+PARAMETER_HOLD_MESSAGE = '同一设备及包版本连续两次卡在相同检测阶段，本批保留待复检'
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,7 @@ class BatchQueueServices:
     vpn_error: type[Exception]
     g99_crash_code: str
     g99_crash_note: str
+    installed_version_code: Callable[[str, str], str] = lambda _package, _serial: ''
 
 
 class BatchSchedule:
@@ -125,6 +131,18 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
             attempt = int(entry.get("attempt") or 0)
             position = checkpoint_index + 1
             package_name = str(getattr(task, "package_name", "") or "")
+            checkpoint = host._automation_checkpoint or {}
+            tasks = checkpoint.get("tasks") or []
+            retry_record = tasks[checkpoint_index] if checkpoint_index < len(tasks) else {}
+            selected_stage = retry_record.get("selected_retry_stage")
+            is_resumed_current = bool(
+                attempt == 0
+                and entry.get("resume_stage") in {"fields_detected", "backend_verified"}
+                and checkpoint.get("current_fields")
+            )
+            serial = str(device_profile.get("serial") or "")
+            defer_report = bool(not selected_stage and not is_resumed_current and serial
+                                and operation.has_parameter_hold(package_name))
             initial_stage = (
                 f"延迟重试（第 {attempt}/1 次）"
                 if attempt
@@ -141,18 +159,10 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                     stage=initial_stage,
                 ),
             )
-            host._automation_switch_task_sync(item_id, task)
+            host._automation_switch_task_sync(item_id, task, defer_report=defer_report)
             host._automation_batch_attempt = attempt
             checkpoint = host._automation_checkpoint or {}
             checkpoint["current_index"] = checkpoint_index
-            is_resumed_current = bool(
-                attempt == 0
-                and entry.get("resume_stage") in {
-                    "fields_detected",
-                    "backend_verified",
-                }
-                and checkpoint.get("current_fields")
-            )
             if is_resumed_current:
                 host._automation_fields = dict(
                     checkpoint.get("current_fields") or {}
@@ -192,12 +202,40 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
             )
             live_tasks = (host._automation_checkpoint or {}).get("tasks") or []
             retry_record = live_tasks[checkpoint_index] if checkpoint_index < len(live_tasks) else {}
-            selected_stage = retry_record.get("selected_retry_stage")
             task_succeeded = False
             task_started = False
+            detection_ran = False
+            detection_identity = ()
             try:
-                if host._automation_task_blacklist_guard_sync(item_id, task):
-                    task_started = True
+                if host._automation_task_blacklist_guard_sync(
+                        item_id, task, recheck_delisted=bool(selected_stage), defer_report=defer_report):
+                    # The latest Asana outcome takes priority over a retry hold
+                    # restored from an earlier child queue.
+                    if defer_report:
+                        hold_code = ''
+                        report_hold = True
+                        try:
+                            version = services.installed_version_code(package_name, serial)
+                            identity = (serial, version)
+                            hold_code = operation.parameter_hold(package_name, identity) if version else ''
+                            if hold_code:
+                                report_hold = operation.claim_parameter_hold_report(task, identity, hold_code)
+                        finally:
+                            if report_hold:
+                                host._automation_begin_report('batch')
+                        if hold_code:
+                            if report_hold:
+                                host._automation_finish_report('skipped', 'PARAMETER_RETRY_HELD', PARAMETER_HOLD_MESSAGE)
+                            operation.record(task, 'needs_review', '待人工检查')
+                            host._automation_finish_checkpoint_task(
+                                checkpoint_index, success=False, outcome='needs_review',
+                                message=PARAMETER_HOLD_MESSAGE, finish_report=False,
+                            )
+                            host._safe_after(0, host._set_precheck_task_status, item_id, '待人工检查')
+                            completed_count += 1
+                            host._safe_after(0, lambda count=completed_count:
+                                             host._automation_update_batch_progress(completed=count))
+                            continue
                     if selected_stage and not retry_record.get("retry_requested"):
                         host._automation_asana_client().stories.create_comment(task.gid,
                             "【APK Tool 自动化适配：RECHECK_REQUESTED】\n"
@@ -205,12 +243,13 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                         retry_record["retry_requested"] = True
                         if is_dataclass(task):
                             task = replace(task, workflow_terminal=False, workflow_status="待处理")
+                    task_started = True
                     if not host._precheck_task_is_blacklisted(item_id, task):
                         host._automation_set_batch_stage("检查 Clash VPN")
                         host._automation_ensure_clash_vpn_sync()
                     host._automation_set_batch_stage("检查/安装当前包体")
                     if selected_stage:
-                        host._safe_after(0, host._set_precheck_task_status, item_id, "待处理")
+                        host._safe_after(0, host._set_precheck_task_status, item_id, "待处理", True)
                     if selected_stage in {"submit", "replay"}:
                         if not services.is_package_installed(package_name):
                             raise RuntimeError("当前设备未安装此包，请选择页面预检与下载；未执行参数提交或回放")
@@ -238,9 +277,15 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                         )
                     else:
                         host._automation_set_batch_stage("提取并校验聚合参数")
+                        installed_version = services.installed_version_code(package_name, serial) if serial else ''
+                        detection_identity = (serial, installed_version) if installed_version else ()
+                        detection_ran = True
                         task_succeeded = (
                             host._automation_process_current_task_sync()
                         )
+                elif host._automation_last_result_code == 'AGGREGATION_ALREADY_ADAPTED':
+                    operation.record_parameter_result(package_name, (), '', {})
+                    task_succeeded = True
             except services.requeued_error as exc:
                 host._automation_requeue_missing_package(str(exc))
             except services.vpn_error as exc:
@@ -253,9 +298,9 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                 break
             except Exception as exc:
                 if not host._automation_handle_execution_exception(exc):
-                    message = f"自动化执行失败: {exc}"
-                    host._automation_mark_failed(message)
-                    host._automation_comment_failure("AUTOMATION_FAILED", message)
+                    timeline = getattr(host, '_automation_stage_timeline', None)
+                    message = execution_error_message(exc, getattr(timeline, 'phase', ''))
+                    host._automation_comment_failure(TOOL_ERROR_CODE, message)
                     if host._automation_checkpoint:
                         host._automation_checkpoint["last_error"] = message
                 elif str(host._automation_last_result_code or '').startswith(('ADB_', 'DEVICE_')):
@@ -268,7 +313,23 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                 if task_started:
                     host._automation_cleanup_current_app_sync("当前包体已完成")
 
+            if host._automation_stop_event.is_set():
+                interrupted = True
+                break
+
             deferred_failure = host._automation_deferred_failure
+            if detection_ran:
+                result_code = host._automation_last_result_code if not task_succeeded else ''
+                streak = operation.record_parameter_result(package_name, detection_identity,
+                                                            result_code, host._automation_fields or {})
+                if not selected_stage and streak == 1 and attempt == 0 and not deferred_failure:
+                    deferred_failure = {'code': result_code}
+                elif not selected_stage and streak == PARAMETER_RETRY_LIMIT:
+                    deferred_failure = host._automation_deferred_failure = None
+                    host._automation_report_event('parameter_retry_held', message=PARAMETER_HOLD_MESSAGE,
+                                                  details={'code': result_code})
+                    host._safe_after(0, host._automation_log, f'{package_name}：{PARAMETER_HOLD_MESSAGE}')
+                    host._safe_after(0, host._set_precheck_task_status, item_id, '待人工检查')
             if not task_succeeded and deferred_failure:
                 retry_delay_seconds = services.retry_delay_seconds(
                     deferred_failure.get("code", "")
@@ -279,8 +340,10 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                     delay_seconds=retry_delay_seconds
                 )
                 retry_entry["resume_stage"] = "queued"
+                operation.record(task, '', '适配等待延迟重试')
                 checkpoint = host._automation_checkpoint
                 if checkpoint:
+                    checkpoint['operation_progress'] = operation.state()
                     checkpoint["tasks"][checkpoint_index]["attempt"] = (
                         attempt + 1
                     )
@@ -316,13 +379,8 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                     + ("从所选阶段继续" if selected_stage else "重跑完整流程"),
                 )
                 host._automation_deferred_failure = None
-                operation.record(task, '', '适配等待延迟重试')
                 host._safe_after(0, lambda: host._automation_update_batch_progress(stage='等待延迟重试'))
                 continue
-
-            if host._automation_stop_event.is_set():
-                interrupted = True
-                break
 
             if task_succeeded:
                 succeeded += 1
@@ -350,9 +408,13 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                 launch_failed += 1
             else:
                 failed += 1
+            result_code = str(host._automation_last_result_code or '').strip().upper()
+            replay_label = {
+                'AGGREGATION_REPLAY_SUCCESS': FULL_REPLAY_LABEL,
+                'AGGREGATION_REPLAY_PARTIAL_SUCCESS': PARTIAL_REPLAY_LABEL,
+            }.get(result_code, '') if task_succeeded else ''
             operation.record(task, adaptation_outcome(task_succeeded,
-                host._automation_task_outcome,
-                str(host._automation_last_result_code or '').strip().upper()), '适配已结束')
+                host._automation_task_outcome, result_code), replay_label or '适配已结束')
             completed_count += 1
             other_count = (
                 other_attribution
@@ -392,8 +454,9 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                 checkpoint_index,
                 success=task_succeeded,
                 outcome=host._automation_task_outcome,
+                finish_report=host._automation_last_result_code != 'AGGREGATION_ALREADY_ADAPTED',
                 message=(
-                    "聚合适配成功"
+                    (replay_label or "聚合适配成功")
                     if task_succeeded
                     else (
                         "已加黑，跳过适配；后台同步失败不解除业务加黑"
@@ -433,7 +496,7 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
                                     host._automation_last_result_code or ""
                                 ).strip().upper()
                                 in launch_failure_codes
-                                else "自动化流程失败"
+                                else (host._automation_last_result_message or "工具执行异常：错误原因未记录，请查看本轮日志")
                             )
                         )
                     )
@@ -441,9 +504,9 @@ def run_batch_queue(host, plan: BatchQueuePlan, services: BatchQueueServices):
             )
         stopped = host._automation_stop_event.is_set()
         summary = (
-            f"批量自动适配已停止：成功 {succeeded}，包体闪退 {crashed}，启动失败 {launch_failed}，自动化失败 {failed}，待人工验证 {needs_review}，其他归因 {other_attribution}，TradPlus暂不适配 {unsupported_aggregation}，其他暂不适配 {not_adapted}，待重新安装 {requeued}，延迟重试 {retried} 次"
+            f"批量自动适配已停止：成功 {succeeded}，包体闪退 {crashed}，启动失败 {launch_failed}，处理异常 {failed}，待人工验证 {needs_review}，其他归因 {other_attribution}，TradPlus暂不适配 {unsupported_aggregation}，其他暂不适配 {not_adapted}，待重新安装 {requeued}，延迟重试 {retried} 次"
             if stopped or interrupted
-            else f"批量自动适配完成：成功 {succeeded}，包体闪退 {crashed}，启动失败 {launch_failed}，自动化失败 {failed}，待人工验证 {needs_review}，其他归因 {other_attribution}，TradPlus暂不适配 {unsupported_aggregation}，其他暂不适配 {not_adapted}，待重新安装 {requeued}，延迟重试 {retried} 次"
+            else f"批量自动适配完成：成功 {succeeded}，包体闪退 {crashed}，启动失败 {launch_failed}，处理异常 {failed}，待人工验证 {needs_review}，其他归因 {other_attribution}，TradPlus暂不适配 {unsupported_aggregation}，其他暂不适配 {not_adapted}，待重新安装 {requeued}，延迟重试 {retried} 次"
         )
         host._safe_after(0, host._automation_log, summary)
         summary = operation.summary() + ('｜本子队列已停止' if stopped or interrupted else '')

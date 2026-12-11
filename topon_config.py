@@ -148,6 +148,7 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
     if not should_probe_topon_config(fields):
         return fields
     fields.pop("_topon_config_scope", None)
+    fields.pop("_topon_strategy_index_empty", None)
     verdict = str(fields.get("最终判断") or "")
     recovering = not any(name in verdict.casefold() for name in ("topon", "anythink"))
     if recovering:
@@ -249,6 +250,14 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
             # Only a corrupt binary snapshot allows backup fallback. Valid
             # strategies with conflicts/limits must not use an older backup.
             ids = extract_topon_strategies(database, snapshot, external)
+            if (recovering and fields.get("_autodetector_report_complete")
+                    and suffix == ".kva" and snapshot[:12] == bytes(12)):
+                backup = read(index_path + ".kvb", 2 * 1024 * 1024)
+                # A zero length and checksum in both copies proves emptiness.
+                # No recognized strings alone could also mean an unfamiliar format.
+                if (backup[:12] == bytes(12)
+                        and read(index_path + ".kva", 2 * 1024 * 1024) == snapshot):
+                    fields["_topon_strategy_index_empty"] = True
             break
         if ids is None:
             raise ValueError("TopOn 策略索引损坏、加密或格式不支持")
@@ -270,7 +279,11 @@ def supplement_topon_config(fields, adb, uid, *, runner=subprocess.run):
             fields.pop("_topon_presets_pending_validation", None)
             fields["广告ID识别来源"] = "topon_config_strategy"
             fields["广告ID识别置信度"] = "高"
-        fields["_topon_config_read"] = "已读取有效策略" if applied else "有效策略中未取得缺失广告类型"
+        fields["_topon_config_read"] = (
+            "已读取有效策略" if applied else
+            "已确认 TopOn 主备策略索引均为空" if fields.get("_topon_strategy_index_empty") else
+            "有效策略中未取得缺失广告类型"
+        )
     except (OSError, subprocess.SubprocessError, ValueError, sqlite3.Error) as error:
         if isinstance(error, TopOnConflictError):
             fields["_aggregation_evidence_conflict"] = "TopOn 有效策略对同一广告位给出不同广告类型，需复核"

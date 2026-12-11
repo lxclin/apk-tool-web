@@ -104,6 +104,7 @@ class FakeDevice:
         self.apk_bytes = apk_bytes
         self.fail_pull = fail_pull
         self.pulls = []
+        self.stamp = '100:200'
 
     def runner(self, args, capture_output=True, text=True, timeout=2, **kw):
         assert 0 < timeout <= 45
@@ -113,6 +114,8 @@ class FakeDevice:
         if cmd[1:3] == ['pm', 'path']:
             return SimpleNamespace(returncode=0, stdout='package:/data/app/x/com.demo-yyy/base.apk\n')
         if len(cmd) > 1 and cmd[1] == 'stat':
+            if '%s:%Y:%i' in cmd:
+                return SimpleNamespace(returncode=0, stdout=f'{len(self.apk_bytes)}:{self.stamp}')
             assert '%s' in cmd
             return SimpleNamespace(returncode=0, stdout=f'{len(self.apk_bytes)}')
         if cmd == ['get-serialno']:
@@ -155,6 +158,61 @@ def test_supplement_uses_cache_within_ttl(tmp_path):
     assert len(dev.pulls) == 1  # served from cache
 
 
+def test_missing_key_analysis_is_cached_but_apk_identity_change_rechecks(tmp_path):
+    apk = tmp_path / 'real.apk'
+    make_apk(apk, {'classes.dex': make_dex([IDENTIFIER])})
+    dev = FakeDevice(apk.read_bytes())
+    first = supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=dev.runner)
+    second = supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=dev.runner)
+    assert '没有 SDK Key 候选' in first['_applovin_key_static_read']
+    assert '分析缓存' in second['_applovin_key_static_read']
+    assert len(dev.pulls) == 1
+    dev.stamp = '101:201'
+    supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=dev.runner)
+    assert len(dev.pulls) == 2
+
+
+def test_failed_copy_remains_retryable(tmp_path):
+    apk = tmp_path / 'real.apk'
+    make_apk(apk, {'classes.dex': make_dex([KEY])})
+    dev = FakeDevice(apk.read_bytes(), fail_pull=True)
+    supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=dev.runner)
+    dev.fail_pull = False
+    recovered = supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=dev.runner)
+    assert recovered['AppLovin SDK Key'] == KEY.decode()
+    assert len(dev.pulls) == 2
+
+
+def test_changed_apk_during_read_is_not_cached(tmp_path):
+    apk = tmp_path / 'real.apk'
+    make_apk(apk, {'classes.dex': make_dex([KEY])})
+    dev = FakeDevice(apk.read_bytes())
+    def runner(args, **kwargs):
+        result = dev.runner(args, **kwargs)
+        if args[1] == 'pull':
+            dev.stamp = '102:202'
+        return result
+    result = supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=runner)
+    assert not result.get('AppLovin SDK Key')
+    assert not _KEY_CACHE
+    assert '发生变化' in result['_applovin_key_static_read']
+
+
+def test_no_file_identity_disables_reuse(tmp_path):
+    apk = tmp_path / 'real.apk'
+    make_apk(apk, {'classes.dex': make_dex([KEY])})
+    dev = FakeDevice(apk.read_bytes())
+    def runner(args, **kwargs):
+        if '%s:%Y:%i' in args:
+            return SimpleNamespace(returncode=1, stdout='')
+        return dev.runner(args, **kwargs)
+    for _ in range(2):
+        result = supplement_applovin_sdk_key_static(fields_max(), 'adb', '10360', runner=runner)
+        assert result['AppLovin SDK Key'] == KEY.decode()
+    assert len(dev.pulls) == 2
+    assert not _KEY_CACHE
+
+
 @pytest.mark.parametrize('base', [
     fields_max(key_missing=False),
     {'最终判断': 'TopOn聚合'},
@@ -184,3 +242,16 @@ def test_supplement_result_satisfies_gate():
     fields['AppLovin SDK Key'] = KEY.decode()
     assert get_applovin_sdk_key(fields) == KEY.decode()
     assert applovin_key_gate_issue(fields) is None
+
+
+def test_static_key_reaches_the_backend_payload_despite_sdk_list_placeholder():
+    from automation_adaptation import build_backend_submission_payload
+
+    fields = fields_max()
+    fields["归因平台"] = "AppsFlyer"
+    fields["SDK列表"] = [{"名称": "AppLovin", "key": "未找到"}]
+    package = "com.example.browser"
+    assert build_backend_submission_payload(fields, package)["manual_applovin_sdk_key"] is None
+
+    fields["AppLovin SDK Key"] = KEY.decode()
+    assert build_backend_submission_payload(fields, package)["manual_applovin_sdk_key"] == KEY.decode()

@@ -121,7 +121,7 @@ def validate_checkpoint(data: Any) -> dict | None:
     return deepcopy(data)
 
 
-def resumable_summary(data: dict | None) -> str:
+def resumable_summary(data: dict | None, *, running: bool = False) -> str:
     checkpoint = validate_checkpoint(data)
     if not checkpoint or checkpoint.get("status") not in ACTIVE_STATUSES:
         return ""
@@ -136,9 +136,9 @@ def resumable_summary(data: dict | None) -> str:
         "backend_verified": "后台已生效，等待回放",
     }
     return (
-        f"上次队列停在 {task['package_name']} · "
+        f"{'当前队列正在处理' if running else '上次队列停在'} {task['package_name']} · "
         f"{stage_labels.get(checkpoint.get('stage'), checkpoint.get('stage'))} · "
-        f"剩余 {remaining} 个"
+        f"剩余 {remaining} 个{'（含当前包）' if running else ''}"
     )
 
 

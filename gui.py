@@ -5,7 +5,9 @@ import threading
 import time
 import traceback
 import codecs
+import math
 import urllib.request
+import zipfile
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime, timedelta, timezone
@@ -17,12 +19,20 @@ import subprocess
 from types import SimpleNamespace
 from dataclasses import replace, is_dataclass
 from contextlib import contextmanager, ExitStack, nullcontext
+from collections import deque
+from requests import RequestException
 
 from qr_generator import generate_qr
 from automation_log_archive import RawLogArchive
+from automation_errors import (TOOL_ERROR_CODE, TOOL_ERROR_CODES,
+                               ART_RUNTIME_REVIEW_CODE, ART_RUNTIME_REVIEW_STATUS,
+                               execution_error_message, is_execution_error_status,
+                               specific_review_status, is_specific_review_status,
+                               BACKEND_PACKAGE_NOT_FOUND, PACKAGE_DELISTED_STATUS, is_backend_package_missing)
 from process_watch import ProcessWatch
 from device_operation_audit import CommandAudit, operation_context, resolve_command_serial
 from device_execution import execution_for, run_device_workflow
+from action_script_replay_setup import prepare_action_script_replay
 from batch_progress import BatchProgress, adaptation_outcome, batch_status_hint
 from batch_queue import (BatchQueuePlan, BatchQueueServices, run_batch_queue,
                          wait_for_deferred_retry, wait_if_paused)
@@ -32,7 +42,9 @@ from automation_timing import (ElapsedBudget, StageTimeline, DETECTION_REVIEW_CO
 from app_paths import app_data_dir
 from apk_read_session import ApkReadSession
 from supplement_cadence import SupplementCadence
-from adb_pusher import bound_adb_serial
+from adb_pusher import _adb_prefix, bound_adb_serial
+from device_selection import (selected_serial, select_serial, parse_devices,
+                              default_serial, bind_command)
 from admob_environment import (optional_trial as run_admob_compatibility_trial,
     recover_pending as recover_admob_compatibility, ENV_CODES as ADMOB_ENV_CODES,
     RESTORE_FAILED as ADMOB_RESTORE_FAILED, format_compatibility_state)
@@ -42,8 +54,7 @@ from foreground_state import (probe_foreground_state, apply_foreground_review,
                               EarlyForegroundGuard, needs_foreground_recovery,
                               permission_dialog_blocking,
                               restore_foreground, foreground_occupier,
-                              REVIEW_CODE as FOREGROUND_REVIEW_CODE,
-                              REVIEW_STATUS as FOREGROUND_REVIEW_STATUS)
+                              REVIEW_CODE as FOREGROUND_REVIEW_CODE)
 from launch_diagnostics import (collect_launch_failure_diagnostics, format_launch_diagnostics,
                                 summarize_launch_attempt, LAUNCH_FAILURE_CODES, safe_line)
 from adb_pusher import extract_runtime_ad_unit_ids
@@ -60,6 +71,8 @@ from auto_asana.main import (
     _build_gs_service,
     get_asana_tasks_for_date,
     classify_precheck_workflow_status,
+    parse_asana_precheck_task,
+    automation_failure_status,
     reset_automation_failed_tasks_for_date,
     RESETTABLE_PRECHECK_STATUSES,
     get_sheet_data,
@@ -81,7 +94,7 @@ from auto_asana.main import (
 )
 from adb_pusher import (
     check_device, push_apk, push_apk_with_acceptance, set_adb_path, get_adb_path,
-    get_app_uid, get_app_bitness, start_logcat_stream, stop_logcat_stream,
+    get_app_uid, get_app_bitness, get_installed_version_code, start_logcat_stream, stop_logcat_stream,
     run_stream, cmd_to_str, clear_logcat_buffer,
     build_push_config_cmd, build_fix_zygotehole_permissions_cmd, build_zygote_build_cmd,
     build_get_uid_cmd, build_clear_cache_cmd, build_force_stop_cmd,
@@ -101,6 +114,9 @@ from adb_pusher import (
     install_google_play_app,
     launch_app_with_fallback,
     is_package_installed,
+    has_google_crash_apks,
+    install_google_crash_apks,
+    save_google_crash_apks,
     force_stop_app,
     open_google_play_page,
     run_app_launch_precheck,
@@ -117,6 +133,7 @@ from adb_pusher import (
 from ad_replay import (
     DEFAULT_REPLAY_TIMEOUT_SECONDS,
     INTERSTITIAL,
+    MAX_DEBUGGER_BLOCKED,
     REWARDED,
     ReplayExpectation,
     accept_single_format_replay,
@@ -132,18 +149,22 @@ from automation_deferred_retry import (
 )
 from automation_adaptation import (
     add_automation_comment_once as _add_automation_comment_once_impl,
+    missing_af_key_replay_success_note,
     aggregation_gate_issue,
     applovin_key_gate_issue,
     attribution_gate_issue,
     build_aggregation_assessment, is_authoritative_aggregation_upgrade,
     clear_backend_adaptation_via_api,
+    LAUNCH_UNCONFIRMED_NOTE, launch_unconfirmed_fields,
     detect_aggregation_with_one_retry,
     detection_field_issue,
+    prepare_empty_setup_download_review, finish_empty_setup_download_review,
     TRADPLUS_AD_IDS_EMPTY_CODE, TRADPLUS_AD_IDS_EMPTY_NOTE,
     fetch_google_play_install_count,
     format_aggregation_fields,
     aggregation_verdict_display,
     format_detection_review_evidence,
+    format_detection_timeout_evidence,
     has_any_ad_unit_id,
     has_explicit_attribution,
     has_aggregation_type,
@@ -155,12 +176,14 @@ from automation_adaptation import (
     non_game_empty_backend_note,
     empty_aggregation_download_note,
     reconcile_detection_result,
+    read_backend_package_for_adaptation,
     submit_backend_via_api,
     submit_precheck_blacklist_via_api,
     update_asana_aggregation_notes,
 )
-from daily_summary import generate_daily_asana_summary
+from daily_summary import SHANGHAI_TZ, generate_daily_asana_panda_issues, generate_daily_asana_summary
 from cp_candidate_assignment import (
+    CP_PRIORITY_RANK,
     assign_cp_candidates,
     build_historical_success_profile_from_sheets,
     load_cp_assignment_candidates,
@@ -207,14 +230,20 @@ from workflow_engine import (
 )
 from app_version import build_label
 from recognition_rules import RULESET_VERSION
-from replay_reporting import prior_display_matches, replay_timing_lines, prior_display_lines
+from replay_reporting import (FULL_REPLAY_LABEL, PARTIAL_REPLAY_LABEL, replay_success_label,
+                              prior_display_matches, replay_timing_lines, prior_display_lines,
+                              replay_failure_detail)
 from replay_reconciliation import check_current_device_replay
-from manual_replay_review import current_task_context, display_check_message
+from manual_replay_review import (current_task_context, display_check_message,
+                                 read_manual_max_replay_fields, replay_check_failure_message)
+from replay_result_sync import (queue_replay_sync, current_replay_sync,
+                                deliver_replay_sync, replay_status_text, replay_failure_text)
 from copy import deepcopy
 from replay_rotation_policy import (rotation_budget, current_budget as current_replay_budget,
     MAX_ROUNDS as REPLAY_MAX_ROUNDS, MULTI_ID_ROUND_SECONDS,
     BUDGET_REVIEW as REPLAY_BUDGET_REVIEW, ROTATION_REVIEW as REPLAY_ROTATION_REVIEW,
-    REVIEW_CODES as REPLAY_BUDGET_CODES, failure_kind as replay_failure_kind, prioritize_loaded_candidates)
+    REVIEW_CODES as REPLAY_BUDGET_CODES, failure_kind as replay_failure_kind, prioritize_loaded_candidates,
+    minimum_start_budget)
 
 
 def add_precheck_comment_once(*args, **kwargs):
@@ -231,7 +260,7 @@ def add_automation_comment_once(*args, **kwargs):
     return _add_automation_comment_once_impl(*args, **kwargs)
 
 CONFIG_DEFAULT = os.path.expanduser(
-    "~/Documents/适配动作与聚合参数获取_260629/config.json"
+    os.getenv("APK_TOOL_CONFIG_PATH", os.path.join(os.getenv("APK_TOOL_WORK_DIR", "~/APK Tool"), "config.json"))
 )
 MULTI_ID_REPLAY_TIMEOUT_SECONDS = MULTI_ID_ROUND_SECONDS
 TRANSIENT_REPLAY_RETRY_LIMIT = 1
@@ -239,9 +268,7 @@ UNKNOWN_PRECHECK_RETRY_DELAY_SECONDS = 3
 CLEANUP_UNINSTALL_INTERVAL_SECONDS = 2.0
 CLEANUP_UNINSTALL_BATCH_SIZE = 10
 CLEANUP_UNINSTALL_BATCH_COOLDOWN_SECONDS = 10.0
-WORK_DIR_DEFAULT = os.path.expanduser(
-    "~/Documents/适配动作与聚合参数获取_260629"
-)
+WORK_DIR_DEFAULT = os.path.expanduser(os.getenv("APK_TOOL_WORK_DIR", "~/APK Tool"))
 
 SETTINGS_PATH = str(app_data_dir() / "gui_settings.json")
 CRASH_LOG = str(app_data_dir() / "gui_crash.log")
@@ -265,7 +292,7 @@ AUTOMATION_INFRASTRUCTURE_FAILURE_CODES = frozenset(
     }
 )
 REPLAY_ENVIRONMENT_FAILURE_CODES = frozenset(
-    {"REPLAY_MEDIATION_UNAVAILABLE", "SDK_AD_LOAD_MODE_INCOMPATIBLE", "REPLAY_CONFIGURATION_CHANGED", "LOGCAT_ENDED", "LOGCAT_READ_FAILED", "APP_RUNTIME_INJECTION_FAILED", "INJECTION_NETWORK_REVIEW", "SDK_INITIALIZATION_NOT_READY", "REPLAY_EXCEPTION", "REPLAY_ACTIVITY_UNAVAILABLE", "APP_LAUNCH_ENTRY_REVIEW", *ADMOB_ENV_CODES}
+    {"REPLAY_MEDIATION_UNAVAILABLE", "SDK_AD_LOAD_MODE_INCOMPATIBLE", "REPLAY_CONFIGURATION_CHANGED", "LOGCAT_ENDED", "LOGCAT_READ_FAILED", "APP_RUNTIME_INJECTION_FAILED", "INJECTION_NETWORK_REVIEW", "SDK_INITIALIZATION_NOT_READY", "REPLAY_EXCEPTION", "REPLAY_ACTIVITY_UNAVAILABLE", "APP_LAUNCH_ENTRY_REVIEW", MAX_DEBUGGER_BLOCKED, *ADMOB_ENV_CODES}
 )
 INFERRED_AGGREGATION_REVIEW_NOTE = "聚合类型未确认，待人工触发广告复检"
 INFERRED_MAX_REVIEW_NOTE = "MAX聚合推断未验证，待人工触发广告复检"
@@ -393,8 +420,16 @@ class APKToolApp:
         self._background_install_watch_stop_event = threading.Event()
         self._background_auto_adapt_scheduled = False
         self._closing = False
+        self._manual_replay_watch = None
+        self._replay_sync_job = None
+        self._replay_sync_retry_running = False
+        self.manual_replay_status_var = tk.StringVar(value='广告展示：尚未开始｜Asana：尚未同步')
         self._after_ids: set[str] = set()
         self._settings = load_gui_settings()
+        self._device_choices = {}
+        self._device_refresh_running = False
+        self._device_choice = str(self._settings.get('selected_adb_serial') or '')
+        select_serial(self._device_choice)
         self._third_party_download_mode = self._settings.get("third_party_download_mode", "fallback")
         if self._third_party_download_mode not in DOWNLOAD_MODES:
             self._third_party_download_mode = "fallback"
@@ -468,6 +503,7 @@ class APKToolApp:
         self._automation_stop_event = threading.Event()
         self._automation_pause_event = threading.Event()
         self._automation_batch_active = False
+        self._automation_detector_stalls = {}
         self._automation_batch_device_profile: dict = {}
         self._automation_batch_btn = None
         self._automation_pause_btn = None
@@ -515,7 +551,7 @@ class APKToolApp:
             "bulk_device_cleanup"
         )
         self.daily_summary_date_var = tk.StringVar(
-            value=datetime.now().strftime("%Y-%m-%d")
+            value=datetime.now(SHANGHAI_TZ).date().isoformat()
         )
         self._syncing_cleanup_keep_text = False
 
@@ -543,6 +579,8 @@ class APKToolApp:
                 self._settings, "sync_parent_task_gid", DEFAULT_PARENT_TASK_GID
             )
         )
+        self.use_configured_parent_var = tk.BooleanVar(
+            value=self._settings.get("sync_use_configured_parent") is True)
         self.parent_task_url_var = tk.StringVar(value="")
         self.cp_adapt_api_url_var = tk.StringVar(
             value=get_remembered_text(
@@ -606,6 +644,7 @@ class APKToolApp:
 
     def start_background_services(self):
         """Start long-running desktop services after the UI is ready."""
+        self.root.after(0, self._refresh_device_choices)
         self._start_fill_poller()
         self._log_uploader.start()
 
@@ -838,6 +877,8 @@ class APKToolApp:
         if self._closing:
             return
         self._closing = True
+        self._manual_replay_watch = None
+        APKToolApp._stop_manual_replay_archive(self)
         watcher = self.__dict__.get('_process_watch')
         if watcher:
             watcher.stop()
@@ -925,6 +966,94 @@ class APKToolApp:
         else:
             self.status_label.config(text="就绪  |  ADB: 未找到，请点击「设置ADB」指定路径")
 
+    def _device_selection_blockers(self):
+        state = self.__dict__
+        # Saved replay results and Asana-only sync do not use the device.
+        blockers = [label for label, names in (
+            ('自动适配', ('_automation_running',)),
+            ('页面预检或任务读取', ('_precheck_running',)),
+            ('ADB 命令', ('_running_command', '_current_command_proc')),
+            ('参数提取', ('_manual_fields_extract_running',)),
+            ('推送任务配置', ('_device_task_loading',)),
+            ('回放核验', ('_manual_replay_watch', '_manual_replay_check_running')),
+            ('自动化脚本准备', ('_action_script_setup_running',)),
+        ) if any(state.get(name) for name in names)]
+        if self._has_active_logcat():
+            blockers.append('Logcat 日志监听')
+        if (state.get('_manual_replay_archive_run') or {}).get('preparing'):
+            blockers.append('手动回放日志准备')
+        return blockers
+
+    def _refresh_device_choices(self):
+        if self._device_refresh_running:
+            return
+        self._device_refresh_running = True
+        self._device_refresh_btn.configure(state=tk.DISABLED)
+        def read():
+            try:
+                adb = get_adb_path()
+                if not adb:
+                    raise ValueError('未找到 ADB')
+                result = subprocess.run([adb, 'devices', '-l'], capture_output=True,
+                                        text=True, timeout=3)
+                if result.returncode:
+                    raise ValueError('ADB 设备列表读取失败')
+                rows, error = parse_devices(result.stdout), ''
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                rows, error = [], '读取设备失败：' + type(exc).__name__
+            self._safe_after(0, self._apply_device_choices, rows, error)
+        threading.Thread(target=read, daemon=True).start()
+
+    def _apply_device_choices(self, rows, error=''):
+        self._device_refresh_running = False
+        self._device_refresh_btn.configure(state=tk.NORMAL)
+        current = self._device_choice
+        choice = default_serial(rows, current)
+        blockers = self._device_selection_blockers() if choice and not current else []
+        if blockers:
+            choice = ''
+        self._device_choices = {row['label']: row['serial'] for row in rows}
+        labels = list(self._device_choices)
+        label = next((row['label'] for row in rows if row['serial'] == choice), '')
+        if choice and not label:
+            label = f'{choice} · 未连接（保留选择）'
+            labels.insert(0, label)
+            self._device_choices[label] = choice
+        self._device_combo.configure(values=labels)
+        self._device_var.set(label or '请选择设备')
+        if choice != current:
+            self._set_device_choice(choice)
+        hint = self._device_switch_busy_text(blockers) if blockers else f'检测到 {len(rows)} 台设备；默认 Pixel 5'
+        self._device_hint.configure(text=error or hint)
+
+    @staticmethod
+    def _device_switch_busy_text(blockers):
+        return f'正在执行{"、".join(blockers)}，结束后可切换设备'
+
+    def _set_device_choice(self, serial):
+        APKToolApp._stop_manual_replay_archive(self)
+        select_serial(serial)
+        self._device_choice = serial
+        self._cached_uid = None
+        self.uid_var.set('')
+        self._manual_replay_capture = None
+        self._automation_clear_detected_fields('设备已切换，请重新提取参数')
+        self._manual_replay_watch = None
+        self._settings['selected_adb_serial'] = serial
+        save_gui_settings(self._settings)
+
+    def _on_device_selected(self, _event=None):
+        serial = self._device_choices.get(self._device_var.get(), '')
+        blockers = self._device_selection_blockers()
+        if blockers:
+            label = next((label for label, value in self._device_choices.items()
+                          if value == self._device_choice), '请选择设备')
+            self._device_var.set(label)
+            self._device_hint.configure(text=self._device_switch_busy_text(blockers))
+            return
+        self._set_device_choice(serial)
+        self._device_hint.configure(text=f'当前目标设备：{serial}')
+
     # ── APK 工具 Tab ──────────────────────────────────────────────
 
     def _on_download_mode_changed(self, *_args):
@@ -945,24 +1074,49 @@ class APKToolApp:
 
     def _download_third_party_package(self, package_name, *, on_progress=None,
                                       cancelled=None, force_reinstall=False, automatic=False):
+        local_failure = None
+        if has_google_crash_apks(package_name) and not (cancelled and cancelled()):
+            profile = get_connected_device_profile()
+            if profile.get("is_g99") and profile.get("serial"):
+                if on_progress:
+                    on_progress(f"优先安装电脑缓存：{package_name}")
+                local_result = install_google_crash_apks(package_name, profile["serial"], cancelled=cancelled)
+                if local_result.get("ok"):
+                    if on_progress:
+                        on_progress(local_result["message"])
+                    return local_result
+                if local_result.get("code") == "DOWNLOAD_PAUSED":
+                    return local_result
+                local_failure = local_result["message"]
+                if on_progress:
+                    on_progress(f"{local_failure}；尝试第三方下载")
+
         cache = getattr(self, '_batch_download_failures', None) if automatic and getattr(self, '_automation_batch_active', False) else None
         key = (package_name, getattr(self, '_third_party_download_mode', 'fallback'),
                str((getattr(self, '_automation_batch_device_profile', {}) or {}).get('serial') or ''))
         if isinstance(cache, dict) and key in cache and not (cancelled and cancelled()):
             if on_progress:
                 on_progress('本批次相同包下载已失败，复用失败证据；手动下载或新批次可重新尝试')
-            return deepcopy(cache[key])
-        result = download_and_install_third_party(
-            package_name, mode=getattr(self, "_third_party_download_mode", "fallback"),
-            on_progress=on_progress, cancelled=cancelled, force_reinstall=force_reinstall,
-            apkcombo_installer=download_and_install_apkcombo,
-            apkpure_installer=download_and_install_apkpure,
-            aptoide_installer=download_and_install_aptoide,
-        )
-        if (isinstance(cache, dict) and not result.get('ok')
-                and result.get('code') in {'THIRD_PARTY_CHECK_FAILED', 'THIRD_PARTY_NOT_FOUND'}
-                and not (cancelled and cancelled()) and len(cache) < 256):
-            cache[key] = deepcopy(result)
+            result = deepcopy(cache[key])
+        else:
+            result = download_and_install_third_party(
+                package_name, mode=getattr(self, "_third_party_download_mode", "fallback"),
+                on_progress=on_progress, cancelled=cancelled, force_reinstall=force_reinstall,
+                apkcombo_installer=download_and_install_apkcombo,
+                apkpure_installer=download_and_install_apkpure,
+                aptoide_installer=download_and_install_aptoide,
+                site_failures=self.__dict__.setdefault('_apkpure_site_failures', {}),
+            )
+            if (isinstance(cache, dict) and not result.get('ok')
+                    and result.get('code') in {'THIRD_PARTY_CHECK_FAILED', 'THIRD_PARTY_NOT_FOUND'}
+                    and not any(a.get('code') in {'APKPURE_ENDPOINT_DISCONNECTED', 'APKPURE_SITE_UNAVAILABLE'}
+                                for a in result.get('download_attempts', []))
+                    and not (cancelled and cancelled()) and len(cache) < 256):
+                cache[key] = deepcopy(result)
+        if local_failure and not result.get("ok") and result.get("code") != "DOWNLOAD_PAUSED":
+            result = dict(result, message=f"{local_failure}；{result.get('message') or '第三方下载失败'}")
+            if result.get("code") == "THIRD_PARTY_NOT_FOUND":
+                result["code"] = "LOCAL_APK_INSTALL_FAILED"
         return result
 
     def _build_apk_tab(self, parent: ttk.Frame):
@@ -1153,6 +1307,10 @@ class APKToolApp:
             state=tk.DISABLED,
         )
         self._precheck_stop_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self._precheck_pause_btn = ttk.Button(
+            asana_toolbar, text="暂停队列", command=self._automation_toggle_pause,
+        )
+        self._precheck_pause_btn.pack(side=tk.LEFT, padx=(6, 0))
         ttk.Label(
             asana_toolbar,
             text="自动跳过已完成任务",
@@ -1595,14 +1753,21 @@ class APKToolApp:
             status = str(values[3] or "") if len(values) >= 4 else ""
         return is_blacklisted_task(current, status) or is_blacklisted_task(task)
 
-    def _automation_task_blacklist_guard_sync(self, item_id, task) -> bool:
+    def _automation_task_blacklist_guard_sync(self, item_id, task, *, recheck_delisted=False,
+                                              defer_report=False) -> bool:
         """Recheck the business lock before stale queues can reset or launch it."""
+        def finish_report(status, code, message):
+            if defer_report:
+                self._automation_begin_report('batch')
+            self._automation_finish_report(status, code, message)
+
         if self._automation_stop_event.is_set():
             return False
+        status = ''
+        gid = str(getattr(task, 'gid', '') or '').strip()
         blocked = self._precheck_task_is_blacklisted(item_id, task)
         if not blocked:
             try:
-                gid = str(getattr(task, 'gid', '') or '').strip()
                 if not gid:
                     raise ValueError('任务缺少 Asana GID')
                 stories = self._automation_asana_client().stories.get_stories_for_task(
@@ -1617,13 +1782,39 @@ class APKToolApp:
                 self._automation_deferred_failure = None
                 self._automation_last_result_code = 'ASANA_BLACKLIST_CHECK_FAILED'
                 self._automation_last_result_message = message
-                self._automation_finish_report('needs_review', 'ASANA_BLACKLIST_CHECK_FAILED', message)
+                finish_report('needs_review', 'ASANA_BLACKLIST_CHECK_FAILED', message)
                 self._safe_after(0, self._automation_log, message)
                 self._safe_after(0, self._set_precheck_task_status, item_id, '加黑状态待核验')
                 return False
         if self._automation_stop_event.is_set():
             return False
         if not blocked:
+            if not recheck_delisted and status == '聚合适配成功':
+                message = 'Asana 已确认聚合适配成功，跳过旧批次中的重复执行'
+                self._automation_deferred_failure = None
+                self._automation_last_result_code = 'AGGREGATION_ALREADY_ADAPTED'
+                self._automation_last_result_message = message
+                finish_report('skipped', 'AGGREGATION_ALREADY_ADAPTED', message)
+                self._safe_after(0, self._automation_log, message)
+                display = getattr(self._precheck_tasks.get(item_id), 'final_business_status', '')
+                self._safe_after(0, self._set_precheck_task_status, item_id,
+                                 PARTIAL_REPLAY_LABEL if display == PARTIAL_REPLAY_LABEL else FULL_REPLAY_LABEL)
+                return False
+            local_delisted = any(
+                getattr(row, 'workflow_status', '') == PACKAGE_DELISTED_STATUS
+                and str(getattr(row, 'gid', '')) == gid for row in self._precheck_tasks.values()
+            )
+            if (not recheck_delisted and status != '聚合适配成功'
+                    and (status == PACKAGE_DELISTED_STATUS or local_delisted)):
+                message = '包体已下架\n已恢复该任务的CP无记录结论，跳过重复适配。'
+                self._automation_task_outcome = 'not_adapted'
+                self._automation_deferred_failure = None
+                self._automation_last_result_code = BACKEND_PACKAGE_NOT_FOUND
+                self._automation_last_result_message = message
+                finish_report('skipped', BACKEND_PACKAGE_NOT_FOUND, message)
+                self._safe_after(0, self._automation_log, message)
+                self._safe_after(0, self._set_precheck_task_status, item_id, PACKAGE_DELISTED_STATUS)
+                return False
             return True
         if is_dataclass(task):
             self._precheck_tasks[item_id] = replace(
@@ -1633,8 +1824,7 @@ class APKToolApp:
         self._automation_deferred_failure = None
         self._automation_last_result_code = 'BLACKLISTED_TASK_SKIPPED'
         self._automation_last_result_message = '该包已加黑，跳过重置、下载安装、参数提交及回放；后台同步失败不解除加黑'
-        self._automation_finish_report('skipped', 'BLACKLISTED_TASK_SKIPPED',
-                                       self._automation_last_result_message)
+        finish_report('skipped', 'BLACKLISTED_TASK_SKIPPED', self._automation_last_result_message)
         self._safe_after(0, self._automation_log, self._automation_last_result_message)
         self._safe_after(0, self._set_precheck_task_status, item_id, '已加黑')
         return False
@@ -1649,14 +1839,27 @@ class APKToolApp:
                 precheck_status="已加黑", final_business_status="已加黑",
             )
 
-    def _set_precheck_task_status(self, item_id: str, status: str):
+    def _set_precheck_task_status(self, item_id: str, status: str, recheck_delisted: bool = False):
         if not item_id or not self.precheck_task_tree.exists(item_id):
             return
+        task = self._precheck_tasks.get(item_id)
+        if is_dataclass(task):
+            if status in {'聚合适配成功', FULL_REPLAY_LABEL, PARTIAL_REPLAY_LABEL}:
+                self._precheck_tasks[item_id] = replace(task, workflow_status='聚合适配成功',
+                    final_business_status=status, workflow_terminal=True)
+            elif status == PACKAGE_DELISTED_STATUS:
+                self._precheck_tasks[item_id] = replace(task, workflow_status=status,
+                    final_business_status=status, backend_submission_status='本次未提交', workflow_terminal=True)
+            elif getattr(task, 'workflow_status', '') == PACKAGE_DELISTED_STATUS:
+                if recheck_delisted:
+                    self._precheck_tasks[item_id] = replace(task, workflow_status='待处理',
+                        final_business_status='', backend_submission_status='', workflow_terminal=False)
+                elif status not in {'已完成', '聚合适配成功', '已加黑'}:
+                    return
         values = list(self.precheck_task_tree.item(item_id, "values"))
         if len(values) >= 4:
             values[3] = status
             self.precheck_task_tree.item(item_id, values=values)
-        task = self._precheck_tasks.get(item_id)
         gid = str(getattr(task, "gid", "") or "")
         active_statuses = {
             "新增待预检",
@@ -1737,7 +1940,8 @@ class APKToolApp:
         message = ('预检程序异常：' + error + '\n包名：' + package
             + '\n人工检查：检查工具报错后重新预检；本次未形成包体适配结论。'
             + ('\n本包已停止，继续其他任务。' if stopped else '\n未确认本包进程停止，暂停队列。'))
-        self._safe_after(0, self._set_precheck_task_status, item_id, '自动化检测异常')
+        self._safe_after(0, self._set_precheck_task_status, item_id,
+                         specific_review_status('PRECHECK_TASK_EXCEPTION', message))
         self._safe_after(0, self._automation_log, message)
         if operation is not None:
             operation.record(task, 'needs_review', '预检程序异常：'+error)
@@ -1767,8 +1971,17 @@ class APKToolApp:
         profile = device_profile or get_connected_device_profile()
         mode = getattr(self, "_third_party_download_mode", "fallback")
         if profile.get("use_apkcombo_only"):
+            package_name = resolve_google_play_package(value)
+            if has_google_crash_apks(package_name):
+                return {
+                    **third_party_download_result(package_name),
+                    "title": "已找到电脑缓存的包体",
+                    "detail": "G99 将优先安装 Google 设备保存的完整 APK。",
+                    "source": "电脑缓存",
+                    "play_download_unavailable": True,
+                }
             if mode != "apkcombo":
-                return {**third_party_download_result(resolve_google_play_package(value)),
+                return {**third_party_download_result(package_name),
                         'play_download_unavailable': True}
             result = run_apkcombo_only_precheck(value, device_profile=profile)
         else:
@@ -1951,6 +2164,10 @@ class APKToolApp:
 
         play_unavailable = bool(result.get('play_download_unavailable'))
         if result.get("code") in {"APKPURE_AVAILABLE", "APKCOMBO_AVAILABLE", "THIRD_PARTY_DOWNLOAD"}:
+            if not self._precheck_cancel_requested and is_package_installed(result.get("package_name", "")):
+                return {**result, "install_result": {
+                    "ok": True, "code": "ALREADY_INSTALLED", "message": "应用已经安装，无需重复下载",
+                }}
             install_result = self._download_third_party_package(
                 result.get("package_name", ""), on_progress=_progress,
                 cancelled=lambda: self._precheck_cancel_requested,
@@ -2039,7 +2256,9 @@ class APKToolApp:
         if explicit_retry:
             retryable_codes.add('APP_FOREGROUND_NOT_CONFIRMED')
         if first_result.get("ok") or first_result.get("code") not in retryable_codes:
-            return self._finalize_precheck_launch_result(result, first_result)
+            return self._finalize_precheck_launch_result(
+                result, first_result, expected_serial=(_watch_context or {}).get("serial"),
+            )
 
         _progress(
             f"首次启动检查异常（{first_result.get('code', 'UNKNOWN')}），"
@@ -2078,20 +2297,47 @@ class APKToolApp:
                 "first_attempt": first_result,
                 "retry_summary": f"首次 {first_code}；第二次 {second_code}",
             }
-        return self._finalize_precheck_launch_result(result, second_result)
+        return self._finalize_precheck_launch_result(
+            result, second_result, expected_serial=(_watch_context or {}).get("serial"),
+        )
 
     def _finalize_precheck_launch_result(
         self,
         result: dict,
         launch_result: dict,
+        *,
+        expected_serial=None,
     ) -> dict:
-        combined = normalize_login_review_result({**result, "launch_result": launch_result})
-        if (launch_result.get('launch_diagnostics') or {}).get('device_code'):
+        diagnostics = launch_result.get("launch_diagnostics") or {}
+        if diagnostics.get('device_code'):
             raise RuntimeError('设备体检未通过:' + str(launch_result.get('message') or launch_result['code']))
+        if launch_result.get("code") == "APP_CRASHED":
+            cache_note = self._save_google_crash_apks(
+                result.get("package_name", ""), expected_serial or diagnostics.get("device_serial"),
+            )
+            if cache_note:
+                self._safe_after(0, self._automation_log, cache_note)
+                launch_result = dict(
+                    launch_result, message=f"{launch_result.get('message', '')}\n{cache_note}",
+                )
+        combined = normalize_login_review_result({**result, "launch_result": launch_result})
         if launch_result.get("code") == "LOGIN_ENTRY_REVIEW":
             return {**combined, "code": "LOGIN_ENTRY_REVIEW", "title": "登录入口待复检",
                     "detail": launch_result.get("message", ""), "continue_adaptation": False}
         return combined
+
+    def _save_google_crash_apks(self, package_name, expected_serial=None):
+        profile = get_connected_device_profile()
+        serial = profile.get("serial")
+        if (not serial or profile.get("is_g99") or not profile.get("has_play_store")
+                or not profile.get("has_google_play_services")
+                or (expected_serial and expected_serial != serial)):
+            return ""
+        try:
+            count = save_google_crash_apks(package_name, serial)
+        except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+            return f"Google 设备闪退包体保存失败：{package_name}；{exc}"
+        return f"已保存 Google 设备闪退包体：{package_name}（{count} 个 APK，供 G99 复检）"
 
     @staticmethod
     def _comment_result_for_precheck(result: dict) -> dict:
@@ -2172,6 +2418,9 @@ class APKToolApp:
                 not in actionable_restored_statuses
             ):
                 status = str(task.workflow_status)
+                if status == '聚合适配成功':
+                    status = (PARTIAL_REPLAY_LABEL if getattr(task, 'final_business_status', '') == PARTIAL_REPLAY_LABEL
+                              else FULL_REPLAY_LABEL)
             else:
                 gid = str(getattr(task, "gid", "") or "")
                 status = (
@@ -2274,7 +2523,8 @@ class APKToolApp:
             if (
                 task is not None and task.gid and not task.completed
                 and not self._precheck_task_is_blacklisted(item_id, task)
-                and len(values) >= 4 and values[3] in RESETTABLE_PRECHECK_STATUSES
+                and len(values) >= 4 and (values[3] in RESETTABLE_PRECHECK_STATUSES
+                                        or is_execution_error_status(values[3]) or is_specific_review_status(values[3]))
             ):
                 candidates.append(task)
         if not candidates:
@@ -2405,8 +2655,10 @@ class APKToolApp:
     def _on_stop_batch_precheck(self):
         if self._precheck_running:
             self._precheck_cancel_requested = True
+            self._automation_pause_event.set()
+            self._refresh_workflow_pause_buttons()
             self._precheck_status.config(
-                text="将在当前任务结束后停止...", foreground="#ef6c00"
+                text="当前预检结束后停止，后台预检保持暂停", foreground="#ef6c00"
             )
 
     def _on_start_precheck_then_automation(self):
@@ -2463,6 +2715,11 @@ class APKToolApp:
         )
 
     def _start_automation_after_precheck(self, operation=None):
+        if self.__dict__.get('_closing'):
+            return
+        if self._workflow_pause_requested():
+            self._safe_after(1000, self._start_automation_after_precheck, operation)
+            return
         eligible_count = len(self._automation_eligible_precheck_tasks())
         if not eligible_count:
             if self._background_install_watch_count(auto_adapt_only=True):
@@ -2588,6 +2845,8 @@ class APKToolApp:
             entries = list(self._background_install_watch_entries.values())
 
         for entry in entries:
+            if self._workflow_pause_requested():
+                return
             with entry.setdefault('processing_lock', threading.RLock()):
                 if not self._background_download_current(entry) or entry.get('completion_pending'):
                     continue
@@ -2612,6 +2871,8 @@ class APKToolApp:
                     # A pending adaptation gets priority over another startup
                     # probe. The lease also closes the check/start race.
                     with self._device_execution().try_hold() as acquired:
+                        if self._workflow_pause_requested():
+                            return
                         if not acquired or self.__dict__.get('_automation_running'):
                             if not entry.get('launch_deferred'):
                                 entry['launch_deferred'] = True
@@ -2691,7 +2952,7 @@ class APKToolApp:
     def _maybe_start_scoped_background_auto_adapt(self, gids, operation=None):
         if self._closing:
             return
-        if self._precheck_running or self._automation_running:
+        if self._workflow_pause_requested() or self._precheck_running or self._automation_running:
             self._safe_after(1000, lambda: self._maybe_start_scoped_background_auto_adapt(gids, operation))
             return
         self._automation_run_eligible_batch(task_gids=gids, **({"operation": operation} if operation is not None else {}))
@@ -2703,7 +2964,9 @@ class APKToolApp:
         self._safe_after(300, lambda: self._maybe_start_background_auto_adapt(operation))
 
     def _maybe_start_background_auto_adapt(self, operation=None):
-        if self._precheck_running or self._automation_running:
+        if self.__dict__.get('_closing'):
+            return
+        if self._workflow_pause_requested() or self._precheck_running or self._automation_running:
             self._safe_after(1000, lambda: self._maybe_start_background_auto_adapt(operation))
             return
         self._background_auto_adapt_scheduled = False
@@ -2871,6 +3134,7 @@ class APKToolApp:
             )
             return
 
+        explicit_recheck = selected_gids is not None and operation is None
         if selected_gids is not None:
             queue = [(item, replace(task, workflow_terminal=False, workflow_status="待处理"))
                      for item, task in self._precheck_tasks.items()
@@ -2943,7 +3207,7 @@ class APKToolApp:
                 device_profile = get_connected_device_profile()
                 total = len(queue)
                 for position, (item_id, task) in enumerate(queue, start=1):
-                    if self._precheck_cancel_requested:
+                    if not self._wait_for_precheck_resume():
                         break
                     if self._precheck_task_is_blacklisted(item_id, task):
                         if operation is not None:
@@ -2954,13 +3218,16 @@ class APKToolApp:
                     self._precheck_ensure_clash_vpn_sync()
                     processed_before = processed
                     try:
-                        if selected_gids is not None:
+                        if explicit_recheck:
                             client.stories.create_comment(task.gid,
                                 "【APK Tool 自动化适配：RECHECK_REQUESTED】\n"
                                 f"包名：{task.package_name}\n用户指定仅重试此任务，从页面预检与下载继续。")
                         value = getattr(task, "gp_link", "") or getattr(task, "package_name", "")
                         self._safe_after(0, self._select_precheck_item, item_id)
-                        self._safe_after(0, self._set_precheck_task_status, item_id, "检查中")
+                        if explicit_recheck:
+                            self._safe_after(0, self._set_precheck_task_status, item_id, "检查中", True)
+                        else:
+                            self._safe_after(0, self._set_precheck_task_status, item_id, "检查中")
                         self._safe_after(
                             0,
                             lambda position=position, total=total: self._precheck_status.config(
@@ -3015,6 +3282,8 @@ class APKToolApp:
                             else:
                                 # The eligibility check has passed, but Play has
                                 # not necessarily accepted an Install tap yet.
+                                if not self._wait_for_precheck_resume():
+                                    break
                                 self._safe_after(
                                     0, self._set_precheck_task_status, item_id, "准备下载"
                                 )
@@ -3031,6 +3300,8 @@ class APKToolApp:
                                 if install_result.get("code") == "DOWNLOAD_STARTED":
                                     pending_downloads.append((item_id, task, result))
                                 if launch_check and install_result.get("ok"):
+                                    if not self._wait_for_precheck_resume():
+                                        break
                                     self._safe_after(
                                         0,
                                         self._set_precheck_task_status,
@@ -3144,7 +3415,7 @@ class APKToolApp:
                         deferred_downloads,
                         start=1,
                     ):
-                        if self._precheck_cancel_requested:
+                        if not self._wait_for_precheck_resume():
                             break
                         if self._precheck_task_is_blacklisted(item_id, task):
                             if operation is not None:
@@ -3201,6 +3472,8 @@ class APKToolApp:
                                 pending_downloads.append((item_id, task, result))
 
                             if launch_check and install_result.get("ok"):
+                                if not self._wait_for_precheck_resume():
+                                    break
                                 self._safe_after(
                                     0,
                                     self._set_precheck_task_status,
@@ -3359,7 +3632,7 @@ class APKToolApp:
                     if retry_downloads or selected_gids is not None:
                         retry_gids = {str(task.gid) for _, task in queue}
                         self._safe_after(
-                            0, lambda: self._automation_run_eligible_batch(task_gids=retry_gids, operation=operation)
+                            0, self._maybe_start_scoped_background_auto_adapt, retry_gids, operation
                         )
                     else:
                         self._safe_after(0, self._start_automation_after_precheck, operation)
@@ -3543,6 +3816,8 @@ class APKToolApp:
 
         def _run():
             try:
+                if not self._wait_for_precheck_resume():
+                    return
                 self._precheck_ensure_clash_vpn_sync()
                 if (
                     selected_task is not None
@@ -3575,12 +3850,16 @@ class APKToolApp:
                         "THIRD_PARTY_DOWNLOAD",
                     }
                 ):
+                    if not self._wait_for_precheck_resume():
+                        return
                     if selected_item_id:
                         self._safe_after(
                             0, self._set_precheck_task_status, selected_item_id, "准备下载"
                         )
                     result = self._install_after_precheck(result)
                     if launch_check and (result.get("install_result") or {}).get("ok"):
+                        if not self._wait_for_precheck_resume():
+                            return
                         if selected_item_id:
                             self._safe_after(
                                 0,
@@ -3663,7 +3942,8 @@ class APKToolApp:
         info_frame.pack(fill=tk.X, **pad)
         ttk.Label(
             info_frame,
-            text="粘贴自动化脚本 JSON 后一键调整：首个 delay 固定至少 15000ms，其余 delay 使用下方配置。",
+            text=("粘贴自动化脚本 JSON 后一键调整：首个 delay 固定至少 15000ms，其余 delay 使用下方配置。\n"
+                  "当前 taskUUID 为 rec_window_test_snow 时，调整后会清除目标应用数据并推送 test_snow 配置。"),
             foreground="gray",
             justify=tk.LEFT,
             wraplength=760,
@@ -3728,6 +4008,8 @@ class APKToolApp:
     # ── ADB 指令 Tab ──────────────────────────────────────────────
 
     def _build_adb_tab(self, parent: ttk.Frame):
+        if self.__dict__.get('manual_replay_status_var') is None:
+            self.manual_replay_status_var = tk.StringVar(master=parent, value='广告展示：尚未开始｜Asana：尚未同步')
         pad = {"padx": 10, "pady": 5}
 
         # --- 配置区域 ---
@@ -3854,7 +4136,7 @@ class APKToolApp:
         self._stop_logcat_btn.pack(side=tk.LEFT, padx=2)
         self.monitor_label = ttk.Label(uid_filter_row, text="当前未监听", foreground="gray")
         self.monitor_label.pack(side=tk.LEFT, padx=10)
-        ttk.Label(logcat_frame, text="参数监听仅提取参数；不会自动更新任务的回放结论。",
+        ttk.Label(logcat_frame, text="聚合回放自动核对真实展示并同步结果；参数识别不代表广告已展示。",
                   foreground="#616161").pack(anchor=tk.W, pady=(0, 4))
 
         # 崩溃日志按钮（独立一行，醒目，不需要 UID）
@@ -3877,11 +4159,17 @@ class APKToolApp:
             extract_row, text="🔍 提取聚合参数",
             command=self._on_extract_fields
         ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(extract_row, text="核验并同步回放结果",
-                   command=lambda: self._on_verify_adb_replay(sync=True)).pack(side=tk.LEFT, padx=6)
-        ttk.Label(extract_row, text="核验当前日志；确认成功后同步任务并结束本包，不重新启动",
-                  foreground="#81c784").pack(side=tk.LEFT, padx=8)
-        self.manual_replay_status_var = tk.StringVar(value="尚未核验当前回放；提取参数后会自动补验")
+        self._replay_retry_sync_btn = ttk.Button(extract_row, text='重试同步', state=tk.DISABLED,
+                                               command=self._on_retry_replay_sync)
+        more = ttk.Menubutton(extract_row, text='更多操作')
+        menu = tk.Menu(more, tearoff=False)
+        menu.add_command(label='重新核对当前日志', command=lambda: self._on_verify_adb_replay(sync=True))
+        menu.add_command(label='重试当前任务同步', command=lambda: self._on_retry_replay_sync(load_current=True))
+        menu.add_command(label='停止当前回放核验', command=self._stop_manual_replay_watch)
+        more.configure(menu=menu)
+        more.pack(side=tk.LEFT, padx=2)
+        ttk.Label(extract_row, text='手动打开应用后自动核验；重试同步不会重新播放广告',
+                  foreground='#616161').pack(side=tk.LEFT, padx=8)
         ttk.Label(logcat_frame, textvariable=self.manual_replay_status_var,
                   wraplength=980).pack(anchor=tk.W)
 
@@ -4059,9 +4347,11 @@ class APKToolApp:
         parent_gid_field = ttk.Frame(parent_gid_row)
         parent_gid_field.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         ttk.Entry(parent_gid_field, textvariable=self.parent_task_gid_var).pack(fill=tk.X)
+        ttk.Checkbutton(parent_gid_field, text="使用指定父任务（同步前校验日期范围）",
+                        variable=self.use_configured_parent_var).pack(anchor=tk.W)
         self.parent_task_url_status_label = ttk.Label(
             parent_gid_field,
-            text="保留用于兼容旧配置；每次同步会按日期从 Asana 自动检查并选择正确父表。",
+            text="未勾选时优先使用覆盖当天且日期范围最窄的父任务。勾选后仅使用指定 GID，并校验日期。",
             foreground="gray",
             wraplength=640,
             justify=tk.LEFT,
@@ -4361,6 +4651,18 @@ class APKToolApp:
             justify=tk.LEFT,
         ).pack(fill=tk.X, padx=12, pady=(12, 8))
 
+        filter_row = ttk.Frame(dialog)
+        filter_row.pack(fill=tk.X, padx=12, pady=(0, 8))
+        ttk.Label(filter_row, text="CP 优先级").pack(side=tk.LEFT, padx=(0, 6))
+        priority_filter = ttk.Combobox(
+            filter_row, values=("全部", *CP_PRIORITY_RANK, "未标注"),
+            state="readonly", width=8,
+        )
+        priority_filter.current(0)
+        priority_filter.pack(side=tk.LEFT)
+        filter_status = ttk.Label(filter_row)
+        filter_status.pack(side=tk.LEFT, padx=8)
+
         table_frame = ttk.Frame(dialog)
         table_frame.pack(fill=tk.BOTH, expand=True, padx=12)
         columns = (
@@ -4386,8 +4688,10 @@ class APKToolApp:
             tree.heading(column, text=headings[column])
             tree.column(column, width=widths[column], anchor=tk.W)
         selected: set[str] = set()
+        row_priorities: dict[str, str] = {}
         for index, item in enumerate(candidates):
-            iid=str(index)
+            iid = str(index)
+            row_priorities[iid] = item.get("priority") or "未标注"
             if item.get("default_selected"):
                 selected.add(iid)
             tree.insert(
@@ -4396,7 +4700,7 @@ class APKToolApp:
                 iid=iid,
                 values=(
                     "☑" if iid in selected else "☐",
-                    item.get("priority", "未标注"),
+                    row_priorities[iid],
                     {"高概率": "推荐候选", "高概率+加黑候选": "推荐/预检候选",
                      "低概率/加黑候选": "预检候选"}.get(
                         item.get("selection_group", ""), item.get("selection_group", "")),
@@ -4423,8 +4727,26 @@ class APKToolApp:
 
         def _update_selected_count():
             count = len(selected)
-            selected_count_var.set(f"当前已勾选 {count} / {len(candidates)} 个 CP")
+            count_text = f"当前已勾选 {count} / {len(candidates)} 个 CP"
+            hidden_count = len(selected.difference(tree.get_children()))
+            if hidden_count:
+                count_text += f"（{hidden_count} 个在当前筛选中隐藏）"
+            selected_count_var.set(count_text)
             submit_btn.configure(text=f"将勾选的 {count} 个 CP 分配为 rain")
+
+        def _filter_priority(_event):
+            priority = priority_filter.get()
+            visible = [iid for iid, value in row_priorities.items()
+                       if priority == "全部" or value == priority]
+            tree.focus("")
+            tree.set_children("", *visible)
+            tree.yview_moveto(0)
+            filter_status.configure(
+                text=f"显示 {len(visible)} 个 CP" if visible else "当前优先级无候选包体"
+            )
+            _update_selected_count()
+
+        priority_filter.bind("<<ComboboxSelected>>", _filter_priority)
 
         def _toggle(event=None):
             iid = (
@@ -4454,13 +4776,13 @@ class APKToolApp:
                 for index, item in enumerate(candidates)
                 if item.get("default_selected")
             )
-            for iid in tree.get_children():
+            for iid in row_priorities:
                 _paint(iid)
             _update_selected_count()
 
         def _clear_selection():
             selected.clear()
-            for iid in tree.get_children():
+            for iid in row_priorities:
                 _paint(iid)
             _update_selected_count()
 
@@ -4605,10 +4927,12 @@ class APKToolApp:
         sa_file       = self.sa_file_var.get().strip()
         proxy_url     = self.proxy_url_var.get().strip()
         parent_gid    = self.parent_task_gid_var.get().strip()
+        preferred_parent_gid = parent_gid if self.use_configured_parent_var.get() else ""
         self._save_sync_settings()
 
         # 基本校验
         missing = []
+        if self.use_configured_parent_var.get() and not parent_gid: missing.append("指定父任务 GID")
         if not sheet_id: missing.append("Sheet ID")
         if not project_gid: missing.append("Asana 项目 GID")
         if not asana_pat: missing.append("Asana PAT")
@@ -4659,6 +4983,7 @@ class APKToolApp:
                     project_gid=project_gid,
                     sheet_name=sheet_name,
                     parent_task_gid=parent_gid or None,
+                    preferred_parent_task_gid=preferred_parent_gid,
                 )
 
                 # 3. 展示结果
@@ -4730,6 +5055,7 @@ class APKToolApp:
         sa_file       = self.sa_file_var.get().strip()
         proxy_url     = self.proxy_url_var.get().strip()
         parent_gid    = self.parent_task_gid_var.get().strip()
+        preferred_parent_gid = parent_gid if self.use_configured_parent_var.get() else ""
         api_url       = self.cp_adapt_api_url_var.get().strip()
         x_token       = self.cp_adapt_x_token_var.get().strip()
         cp_token      = self.cp_adapt_token_var.get().strip()
@@ -4737,6 +5063,7 @@ class APKToolApp:
         self._save_sync_settings()
 
         missing = []
+        if self.use_configured_parent_var.get() and not parent_gid: missing.append("指定父任务 GID")
         if not sheet_id: missing.append("Sheet ID")
         if not project_gid: missing.append("Asana 项目 GID")
         if not asana_pat: missing.append("Asana PAT")
@@ -4781,10 +5108,11 @@ class APKToolApp:
 
                 self._safe_after(0, lambda: self._sync_log("[2/5] 检查 Asana 日期父表 ...", "cmd"))
                 sync_date = datetime.now().date()
-                validated_parent_task = find_matching_adaptation_parent_task(
-                    asana_client,
-                    sync_date,
-                )
+                if preferred_parent_gid:
+                    validated_parent_task = find_matching_adaptation_parent_task(
+                        asana_client, sync_date, preferred_parent_gid=preferred_parent_gid)
+                else:
+                    validated_parent_task = find_matching_adaptation_parent_task(asana_client, sync_date)
                 parent_is_fallback = validated_parent_task.end_date < sync_date
                 self._safe_after(0, lambda: self._sync_log(
                     (
@@ -4820,6 +5148,7 @@ class APKToolApp:
                     project_gid=project_gid,
                     sheet_name=sheet_name,
                     parent_task_gid=parent_gid or None,
+                    preferred_parent_task_gid=preferred_parent_gid,
                     notes_by_name=prefill_result.get("notes_by_name") or None,
                     validated_parent_task=validated_parent_task,
                 )
@@ -4869,6 +5198,19 @@ class APKToolApp:
             self.root, text="就绪", relief=tk.SUNKEN, anchor=tk.W, padding=(6, 2)
         )
         self.status_label.pack(side=tk.BOTTOM, fill=tk.X)
+
+        device_row = ttk.Frame(self.root, padding=(10, 5))
+        device_row.pack(fill=tk.X)
+        ttk.Label(device_row, text='目标设备').pack(side=tk.LEFT)
+        self._device_var = tk.StringVar(value='正在读取设备…')
+        self._device_combo = ttk.Combobox(device_row, textvariable=self._device_var,
+                                         state='readonly', width=64)
+        self._device_combo.pack(side=tk.LEFT, padx=8)
+        self._device_combo.bind('<<ComboboxSelected>>', self._on_device_selected)
+        self._device_refresh_btn = ttk.Button(device_row, text='刷新设备', command=self._refresh_device_choices)
+        self._device_refresh_btn.pack(side=tk.LEFT)
+        self._device_hint = ttk.Label(device_row, text='默认 Pixel 5')
+        self._device_hint.pack(side=tk.LEFT, padx=8)
 
         notebook = ttk.Notebook(self.root)
         self._main_notebook = notebook
@@ -4927,7 +5269,8 @@ class APKToolApp:
             info,
             text=(
                 "读取所选日期执行分组中的当日评论，自动归类聚合通过、动作通过、"
-                "暂不适配和加黑；使用“数据同步”页中的项目 GID 与 Asana PAT。"
+                "暂不适配和加黑，也可单独导出 @panda 的问题。"
+                "使用“数据同步”页中的项目 GID 与 Asana PAT。"
             ),
             foreground="#757575",
             wraplength=780,
@@ -4936,22 +5279,31 @@ class APKToolApp:
         toolbar = ttk.Frame(container)
         toolbar.pack(fill=tk.X, pady=(12, 8))
         ttk.Label(toolbar, text="日期：").pack(side=tk.LEFT)
-        ttk.Entry(
+        self._daily_summary_date_entry = ttk.Entry(
             toolbar, textvariable=self.daily_summary_date_var, width=14
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        )
+        self._daily_summary_date_entry.pack(side=tk.LEFT, padx=(0, 8))
         self._daily_summary_generate_btn = ttk.Button(
             toolbar, text="生成总结", command=self._on_generate_daily_summary
         )
         self._daily_summary_generate_btn.pack(side=tk.LEFT)
-        ttk.Button(
-            toolbar, text="一键复制", command=self._copy_daily_summary
-        ).pack(side=tk.LEFT, padx=(8, 0))
-        self._daily_summary_status = ttk.Label(
-            toolbar, text="就绪", foreground="#757575"
+        self._daily_panda_issues_btn = ttk.Button(
+            toolbar, text="生成 @panda 问题",
+            command=lambda: self._on_generate_daily_summary(panda_only=True),
         )
-        self._daily_summary_status.pack(side=tk.RIGHT)
+        self._daily_panda_issues_btn.pack(side=tk.LEFT, padx=(8, 0))
+        self._daily_summary_copy_btn = ttk.Button(
+            toolbar, text="一键复制", state=tk.DISABLED, command=self._copy_daily_summary,
+        )
+        self._daily_summary_copy_btn.pack(side=tk.LEFT, padx=(8, 0))
+        status_row = ttk.Frame(container)
+        status_row.pack(fill=tk.X)
+        self._daily_summary_status = ttk.Label(
+            status_row, text="就绪", foreground="#757575"
+        )
+        self._daily_summary_status.pack(anchor=tk.W, pady=(0, 8))
 
-        result_frame = ttk.LabelFrame(container, text="总结预览", padding=8)
+        self._daily_summary_result_frame = result_frame = ttk.LabelFrame(container, text="输出预览", padding=8)
         result_frame.pack(fill=tk.BOTH, expand=True)
         self.daily_summary_text = tk.Text(
             result_frame,
@@ -4959,27 +5311,63 @@ class APKToolApp:
             font=("SF Mono", 11),
             padx=10,
             pady=10,
+            state=tk.DISABLED,
         )
         scroll = ttk.Scrollbar(
             result_frame, orient=tk.VERTICAL, command=self.daily_summary_text.yview
         )
         self.daily_summary_text.configure(yscrollcommand=scroll.set)
+        self.daily_summary_text.tag_configure("asana_link", foreground="#1565c0", underline=True)
+        self.daily_summary_text.tag_bind("asana_link", "<Button-1>", self._open_daily_summary_link)
         self.daily_summary_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.daily_summary_date_var.trace_add("write", self._on_daily_summary_date_changed)
 
-    def _set_daily_summary_result(self, result: dict):
-        self.daily_summary_text.delete("1.0", tk.END)
-        self.daily_summary_text.insert("1.0", result.get("text", ""))
+    def _on_daily_summary_date_changed(self, *_args):
+        self._set_daily_summary_preview("")
+        self._daily_summary_status.config(text="就绪", foreground="#757575")
+
+    def _open_daily_summary_link(self, event):
+        import webbrowser
+
+        preview = self.daily_summary_text
+        row = preview.index(f"@{event.x},{event.y}").split(".")[0]
+        url = preview.get(f"{row}.0", f"{row}.end")
+        if re.fullmatch(r"https://app\.asana\.com/[^\s]+", url):
+            webbrowser.open(url)
+
+    def _set_daily_summary_preview(self, text: str, target_date=None):
+        preview = self.daily_summary_text
+        preview.configure(state=tk.NORMAL)
+        preview.delete("1.0", tk.END)
+        preview.insert("1.0", text)
+        for row, line in enumerate(text.splitlines(), start=1):
+            if re.fullmatch(r"https://app\.asana\.com/[^\s]+", line):
+                preview.tag_add("asana_link", f"{row}.0", f"{row}.end")
+        preview.configure(state=tk.DISABLED)
+        self._daily_summary_result_frame.config(text=f"输出预览 · {target_date}" if target_date else "输出预览")
+        self._daily_summary_copy_btn.configure(state=tk.NORMAL if text.strip() else tk.DISABLED)
+
+    def _set_daily_summary_result(self, result: dict, panda_only: bool, target_date):
+        self._set_daily_summary_preview(result.get("text", ""), target_date)
+        detail = f"{result.get('task_count', 0)} 个任务 · {result.get('comment_count', 0)} 条当日评论"
+        failures = 0
+        if panda_only:
+            failures = len(result.get("failed_tasks", []))
+            task_count = result.get("task_count", 0)
+            read_count = result.get("read_count", task_count)
+            detail = f"已读取 {read_count}/{task_count} 个任务 · 匹配 {result.get('issue_count', 0)} 条 @panda 问题"
+            if failures:
+                detail += f" · {failures} 个任务读取失败"
+            skipped = task_count - read_count - failures
+            if skipped > 0:
+                detail += f" · 跳过 {skipped} 个非包体任务"
         self._daily_summary_status.config(
-            text=(
-                f"{result.get('section_name', '')} · "
-                f"{result.get('task_count', 0)} 个任务 · "
-                f"{result.get('comment_count', 0)} 条当日评论"
-            ),
-            foreground="#2e7d32",
+            text=f"{result.get('section_name', '')} · {detail}",
+            foreground="#ef6c00" if failures else "#2e7d32",
         )
 
-    def _on_generate_daily_summary(self):
+    def _on_generate_daily_summary(self, *, panda_only: bool = False):
         if self._daily_summary_running:
             return
         try:
@@ -4994,6 +5382,7 @@ class APKToolApp:
         project_gid = self.project_gid_var.get().strip()
         asana_pat = self.asana_pat_var.get().strip()
         if not project_gid or not asana_pat:
+            self._set_daily_summary_preview("", target_date)
             self._daily_summary_status.config(
                 text="请先在数据同步页填写项目 GID 和 Asana PAT",
                 foreground="#e53935",
@@ -5001,26 +5390,30 @@ class APKToolApp:
             return
 
         self._daily_summary_running = True
-        self._daily_summary_generate_btn.configure(state=tk.DISABLED)
+        controls = (self._daily_summary_date_entry, self._daily_summary_generate_btn, self._daily_panda_issues_btn)
+        for control in controls:
+            control.configure(state=tk.DISABLED)
+        self._set_daily_summary_preview("", target_date)
         self._daily_summary_status.config(text="正在读取 Asana 评论...", foreground="#ef6c00")
+
+        generate = generate_daily_asana_panda_issues if panda_only else generate_daily_asana_summary
+
+        def _finish(result=None, error=None):
+            self._daily_summary_running = False
+            for control in controls:
+                control.configure(state=tk.NORMAL)
+            if error is None:
+                self._set_daily_summary_result(result, panda_only, target_date)
+            else:
+                self._daily_summary_status.config(text=f"生成失败：{error}", foreground="#e53935")
 
         def _run():
             try:
-                result = generate_daily_asana_summary(
-                    build_asana_client(asana_pat), project_gid, target_date
-                )
-                self._safe_after(0, self._set_daily_summary_result, result)
+                result = generate(build_asana_client(asana_pat), project_gid, target_date)
             except Exception as exc:
-                self._safe_after(
-                    0,
-                    self._daily_summary_status.config,
-                    {"text": f"生成失败：{exc}", "foreground": "#e53935"},
-                )
-            finally:
-                self._daily_summary_running = False
-                self._safe_after(
-                    0, self._daily_summary_generate_btn.configure, {"state": tk.NORMAL}
-                )
+                self._safe_after(0, _finish, None, str(exc))
+            else:
+                self._safe_after(0, _finish, result)
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -5028,12 +5421,13 @@ class APKToolApp:
         text = self.daily_summary_text.get("1.0", tk.END).strip()
         if not text:
             self._daily_summary_status.config(
-                text="请先生成总结", foreground="#e53935"
+                text="当前没有可复制的内容", foreground="#e53935"
             )
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self._daily_summary_status.config(text="总结已复制", foreground="#2e7d32")
+        status = self._daily_summary_status.cget("text").removesuffix(" · 已复制")
+        self._daily_summary_status.config(text=f"{status} · 已复制")
 
     # ── 自动化适配 Tab（不改变现有手动按钮） ────────────────────
 
@@ -5053,23 +5447,10 @@ class APKToolApp:
         return False
 
     def _build_automation_tab(self, parent: ttk.Frame):
+        if self.__dict__.get('manual_replay_status_var') is None:
+            self.manual_replay_status_var = tk.StringVar(master=parent, value='广告展示：尚未开始｜Asana：尚未同步')
         outer = ttk.Frame(parent, padding=10)
         outer.pack(fill=tk.BOTH, expand=True)
-
-        intro = ttk.LabelFrame(outer, text="自动化说明", padding=10)
-        intro.pack(fill=tk.X, pady=(0, 8))
-        self._build_download_mode_controls(intro)
-        ttk.Label(
-            intro,
-            text=(
-                "本页使用独立自动化函数，不改变 ADB 指令页原有按钮。"
-                "单包按钮保留手动校对；批量模式会按预检列表顺序自动完成 "
-                "ADB 配置、参数检测、Asana 回填、后台提交和广告回放验证。"
-            ),
-            foreground="gray",
-            wraplength=820,
-            justify=tk.LEFT,
-        ).pack(anchor=tk.W)
 
         task_frame = ttk.LabelFrame(outer, text="当前 Asana 任务", padding=10)
         task_frame.pack(fill=tk.X, pady=(0, 8))
@@ -5140,16 +5521,27 @@ class APKToolApp:
             field_toolbar, text="尚未提取", foreground="gray"
         )
         self._automation_field_status.pack(side=tk.RIGHT)
+        field_body = ttk.Frame(fields_frame)
+        field_body.pack(fill=tk.BOTH, expand=True)
         self.automation_fields_text = tk.Text(
-            fields_frame,
-            height=10,
+            field_body,
+            height=4,
             wrap=tk.WORD,
             font=("Menlo", 10),
             bg="#f5f5f5",
             fg="#333333",
             state=tk.DISABLED,
         )
-        self.automation_fields_text.pack(fill=tk.BOTH, expand=True)
+        field_scroll = ttk.Scrollbar(field_body, command=self.automation_fields_text.yview)
+        self.automation_fields_text.configure(yscrollcommand=field_scroll.set)
+        self.automation_fields_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        field_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        replay_status_row = ttk.Frame(fields_frame)
+        replay_status_row.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(replay_status_row, textvariable=self.manual_replay_status_var,
+                  wraplength=920).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._automation_retry_sync_btn = ttk.Button(replay_status_row, text='重试同步',
+            command=self._on_retry_replay_sync, state=tk.DISABLED)
 
         control = ttk.LabelFrame(outer, text="自动化执行", padding=10)
         control.pack(fill=tk.X, pady=(0, 8))
@@ -5191,7 +5583,6 @@ class APKToolApp:
             control_buttons,
             text="暂停队列",
             command=self._automation_toggle_pause,
-            state=tk.DISABLED,
         )
         self._automation_pause_btn.pack(side=tk.LEFT, padx=(6, 0))
         status_row = ttk.Frame(control)
@@ -5253,16 +5644,25 @@ class APKToolApp:
         log_frame = ttk.LabelFrame(outer, text="自动化日志", padding=6)
         self._automation_log_frame = log_frame
         log_frame.pack(fill=tk.BOTH, expand=True)
+        log_toolbar = ttk.Frame(log_frame)
+        log_toolbar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(log_toolbar, text="保存当前日志",
+                   command=self._automation_save_current_log).pack(side=tk.LEFT)
+        ttk.Button(log_toolbar, text="打开日志目录",
+                   command=self._automation_open_log_directory).pack(side=tk.LEFT, padx=(6, 0))
+        log_body = ttk.Frame(log_frame)
+        log_body.pack(fill=tk.BOTH, expand=True)
         self.automation_log_text = tk.Text(
-            log_frame,
-            height=11,
+            log_body,
+            height=16,
+            width=1,
             wrap=tk.WORD,
             font=("Menlo", 10),
             bg="#1e1e1e",
             fg="#d4d4d4",
             state=tk.DISABLED,
         )
-        log_scroll = ttk.Scrollbar(log_frame, command=self.automation_log_text.yview)
+        log_scroll = ttk.Scrollbar(log_body, command=self.automation_log_text.yview)
         self.automation_log_text.configure(yscrollcommand=log_scroll.set)
         self.automation_log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -5334,6 +5734,37 @@ class APKToolApp:
         self.automation_log_text.see(tk.END)
         self.automation_log_text.configure(state=tk.DISABLED)
 
+    def _automation_save_current_log(self):
+        content = self.automation_log_text.get("1.0", "end-1c")
+        if not content.strip():
+            messagebox.showinfo("保存日志", "当前没有可保存的自动化日志。", parent=self.root)
+            return
+        destination = filedialog.asksaveasfilename(
+            parent=self.root, title="保存当前自动化日志", defaultextension=".txt",
+            initialfile=f"APK-Tool-automation-{datetime.now():%Y%m%d-%H%M%S}.txt",
+            filetypes=[("文本日志", "*.txt"), ("日志文件", "*.log")],
+        )
+        if not destination:
+            return
+        try:
+            Path(destination).write_text(content, encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("保存日志失败", str(exc), parent=self.root)
+            return
+        self.status_label.config(text=f"日志已保存：{destination}")
+
+    def _automation_open_log_directory(self):
+        directory = Path(AUTOMATION_REPORT_DIR).with_name("automation_logs")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(directory)
+            else:
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.Popen([opener, str(directory)])
+        except OSError as exc:
+            messagebox.showerror("打开日志目录失败", str(exc), parent=self.root)
+
     def _automation_set_status(self, text: str, color: str = "#616161"):
         notice = self._automation_current_interruption_notice()
         if notice and self._automation_interruption_owns_progress():
@@ -5342,8 +5773,10 @@ class APKToolApp:
         self._automation_status.config(text=text, foreground=color)
 
     def _batch_progress_begin(self, queue):
+        from pending_batch import restore_recent_parameter_holds
         operation = BatchProgress()
         operation.add(queue)
+        restore_recent_parameter_holds(operation, Path(app_data_dir()) / 'batch_operation_history', queue)
         self._batch_operation = operation
         self._automation_reset_batch_progress(operation.counts()["total"])
         self._batch_render_precheck_status(operation, replace_previous=True)
@@ -5444,6 +5877,9 @@ class APKToolApp:
                 or self.__dict__.get('_batch_reconciling')):
             return
         if self._precheck_running or self._automation_running:
+            return
+        if allow_continue and self._workflow_pause_requested():
+            self._safe_after(1000, self._batch_reconcile_pending, operation)
             return
         self._batch_reconciling = True
         try:
@@ -5616,6 +6052,8 @@ class APKToolApp:
             appid=self._automation_active_appid,
             mode=mode,
         )
+        self.__dict__.pop('_automation_detection_display_handoff', None)
+        self.__dict__.pop('_automation_replay_candidate_receipt', None)
         self._automation_stage_timeline = StageTimeline()
         self._automation_archive_start_error = None
         self._automation_launch_attempts = []
@@ -5627,8 +6065,10 @@ class APKToolApp:
             message="开始自动化适配",
             data={'loaded_rules_version': RULESET_VERSION},
         )
-        self._process_watch_context = self._process_watch_begin(
-            package_name, 'aggregation_' + mode, report=self._automation_report_path)
+        self._process_watch_context = None
+        if mode != 'manual_replay_check':
+            self._process_watch_context = self._process_watch_begin(
+                package_name, 'aggregation_' + mode, report=self._automation_report_path)
 
     def _process_watch_begin(self, package, source, *, report=''):
         watcher = self.__dict__.get('_process_watch')
@@ -5688,6 +6128,7 @@ class APKToolApp:
     def _automation_start_log_archive(self, uid: str) -> None:
         if not getattr(self, "_automation_report_path", "") or getattr(self, "_automation_raw_log_archive", None):
             return
+        APKToolApp._stop_manual_replay_archive(self)
         try:
             self._automation_raw_log_archive = RawLogArchive(
                 get_adb_path(), uid, self._automation_report_path,
@@ -5851,7 +6292,8 @@ class APKToolApp:
     def _automation_refresh_checkpoint_ui(self):
         if not hasattr(self, "_automation_checkpoint_status"):
             return
-        summary = resumable_summary(self._automation_checkpoint)
+        summary = resumable_summary(self._automation_checkpoint,
+            running=bool(self._automation_running))
         enabled = bool(summary) and not (
             self._automation_running or self.__dict__.get('_precheck_running'))
         pending = self._automation_pending_batch_tasks()
@@ -5873,7 +6315,7 @@ class APKToolApp:
         banner = self.__dict__.get('_automation_interruption_banner')
         if banner is not None:
             # Reserve room for recovery actions and logs at laptop window sizes.
-            self.automation_fields_text.configure(height=4 if notice else 10)
+            self.automation_fields_text.configure(height=3 if notice else 4)
             recovery = self._automation_recovery_row
             if notice:
                 recovery.pack_forget()
@@ -6063,34 +6505,36 @@ class APKToolApp:
         success: bool,
         message: str = "",
         outcome: str = "",
+        finish_report: bool = True,
     ) -> None:
         terminal_outcome = outcome or ("success" if success else "failed")
-        self._automation_finish_report(
-            "success" if success else (
-                "needs_review" if outcome == "needs_review"
-                else "skipped" if outcome else "handled"
-            ),
-            (
-                "AUTOMATION_TASK_SUCCESS"
-                if success
-                else (
-                    "BLACKLISTED_TASK_SKIPPED"
-                    if outcome == "blacklisted"
-                    else "UNSUPPORTED_ATTRIBUTION"
-                    if outcome == "other_attribution"
-                    else "UNSUPPORTED_AGGREGATION"
-                    if outcome == "unsupported_aggregation"
-                    else (self._automation_last_result_code or "NOT_ADAPTED")
-                    if outcome == "not_adapted"
-                    else (self._automation_last_result_code or "REPLAY_NOT_TRIGGERED")
-                    if outcome == "needs_review"
-                    else "TARGET_APP_NOT_INSTALLED"
-                    if outcome == "requeued"
-                    else "AUTOMATION_TASK_HANDLED"
-                )
-            ),
-            message or ("聚合适配成功" if success else "当前包体已处理"),
-        )
+        if finish_report:
+            self._automation_finish_report(
+                "success" if success else (
+                    "needs_review" if outcome == "needs_review"
+                    else "skipped" if outcome else "handled"
+                ),
+                (
+                    "AUTOMATION_TASK_SUCCESS"
+                    if success
+                    else (
+                        "BLACKLISTED_TASK_SKIPPED"
+                        if outcome == "blacklisted"
+                        else "UNSUPPORTED_ATTRIBUTION"
+                        if outcome == "other_attribution"
+                        else "UNSUPPORTED_AGGREGATION"
+                        if outcome == "unsupported_aggregation"
+                        else (self._automation_last_result_code or "NOT_ADAPTED")
+                        if outcome == "not_adapted"
+                        else (self._automation_last_result_code or "REPLAY_NOT_TRIGGERED")
+                        if outcome == "needs_review"
+                        else "TARGET_APP_NOT_INSTALLED"
+                        if outcome == "requeued"
+                        else "AUTOMATION_TASK_HANDLED"
+                    )
+                ),
+                message or ("聚合适配成功" if success else "当前包体已处理"),
+            )
         checkpoint = self._automation_checkpoint
         if not checkpoint:
             return
@@ -6150,6 +6594,8 @@ class APKToolApp:
         return ""
 
     def _automation_set_running(self, running: bool):
+        if running:
+            self._manual_replay_watch = None
         self._automation_close_queue_alert(kind='paused')
         if running and not self._automation_running:
             self._automation_queue_run_generation = self.__dict__.get('_automation_queue_run_generation', 0) + 1
@@ -6177,22 +6623,13 @@ class APKToolApp:
                 state=tk.DISABLED if running else tk.NORMAL
             )
         self._automation_stop_btn.configure(state=tk.NORMAL if running else tk.DISABLED)
-        if self._automation_pause_btn is not None:
-            self._automation_pause_btn.configure(
-                state=(
-                    tk.NORMAL
-                    if running and self._automation_batch_active
-                    else tk.DISABLED
-                ),
-                text="暂停队列",
-            )
         if running:
             self._automation_stop_event.clear()
-            self._automation_pause_event.clear()
+            self._automation_stopped_batch = False
         else:
-            self._automation_pause_event.clear()
             self._automation_batch_active = False
             self._automation_batch_device_profile = {}
+        self._refresh_workflow_pause_buttons()
         self._automation_refresh_checkpoint_ui()
         operation = self.__dict__.get('_batch_operation')
         if operation is not None:
@@ -6243,9 +6680,11 @@ class APKToolApp:
             f"已带入并写入 config: {package_name} / {appid}"
         )
         self._automation_set_status("正在推送 config 并获取 UID...", "#ef6c00")
+        self._device_task_loading = True
         self._automation_use_task_btn.configure(state=tk.DISABLED)
 
         def _finish_error(message: str) -> None:
+            self._device_task_loading = False
             if context_version != self._automation_context_version:
                 self._automation_use_task_btn.configure(state=tk.NORMAL)
                 return
@@ -6254,6 +6693,7 @@ class APKToolApp:
             self._automation_use_task_btn.configure(state=tk.NORMAL)
 
         def _finish_success(uid: str) -> None:
+            self._device_task_loading = False
             if (
                 context_version != self._automation_context_version
                 or package_name != self._automation_current_package_name()
@@ -6326,6 +6766,13 @@ class APKToolApp:
         ):
             return
         text = format_aggregation_fields(data)
+        if data.get('_multi_mediation_parameters'):
+            units = data['_multi_mediation_parameters']
+            text += '\n多聚合广告位（MAX 优先试播）'
+            for platform, label in (('max', 'MAX'), ('topon', 'TopOn')):
+                ad_units = units.get(platform) or {}
+                text += (f"\n{label} 插屏：{ad_units.get('插屏聚合id') or '未找到'}"
+                         f"｜激励：{ad_units.get('激励视频聚合id') or '未找到'}")
         assessment = build_aggregation_assessment(data)
         self.automation_fields_text.configure(state=tk.NORMAL)
         self.automation_fields_text.delete("1.0", tk.END)
@@ -6463,7 +6910,7 @@ class APKToolApp:
         return detection
 
     def _automation_recheck_before_failure_sync(self, detection):
-        from terminal_detection import recover_before_failure, ELIGIBLE
+        from terminal_detection import ELIGIBLE, INCOMPLETE_REPORT, confirm_detection_process, recover_before_failure
         if detection.get('code') not in ELIGIBLE or detection.get('ok'):
             return detection
         recorder = self.__dict__.get('_automation_raw_log_archive')
@@ -6475,8 +6922,9 @@ class APKToolApp:
             return detection
         version = self.__dict__.get('_automation_context_version')
         stop = self.__dict__.get('_automation_stop_event')
+        late_report = detection.get('code') == INCOMPLETE_REPORT
         snapshot = recorder.snapshot()
-        lines = (recorder.reconciliation_lines() if isinstance(recorder, RawLogArchive)
+        lines = (recorder.reconciliation_lines() if isinstance(recorder, RawLogArchive) and not late_report
                  else recorder.detection_lines())
         recovered = recover_before_failure(detection, lines,
             package=package, uid=uid, serial=recorder.device_serial, archive=snapshot,
@@ -6485,7 +6933,33 @@ class APKToolApp:
                 or recorder is not self.__dict__.get('_automation_raw_log_archive')
                 or (stop and stop.is_set())):
             return detection
-        if recovered['fields'].get('_max_restart_revalidated'):
+        if late_report:
+            proof = recovered['fields']['_prewrite_detection_recovered']
+            with bound_adb_serial(recorder.device_serial):
+                try:
+                    fields = self._automation_extract_logcat_fields(uid=str(uid), force_supplements=True)
+                except (OSError, subprocess.SubprocessError):
+                    return detection
+                if (not fields.get('ok') or not fields.get('_autodetector_report_complete')
+                        or fields.get('_detector_pid') != proof['pid']
+                        or fields.get('_detector_package') != package
+                        or fields.get('_detector_round_started_at') != proof['round_started_at']
+                        or fields.get('_runtime_code') or fields.get('_detection_environment_review')
+                        or version != self.__dict__.get('_automation_context_version')
+                        or recorder is not self.__dict__.get('_automation_raw_log_archive')
+                        or (stop and stop.is_set())):
+                    return detection
+                fields['_prewrite_detection_recovered'] = proof
+                if '_aggregation_detection_attempts' in recovered['fields']:
+                    fields['_aggregation_detection_attempts'] = recovered['fields']['_aggregation_detection_attempts']
+                issue = detection_field_issue(fields)
+                recovered = dict(recovered, fields=fields, ok=issue is None,
+                    code=issue[0] if issue else 'AGGREGATION_DETECTED_BEFORE_FAILURE_WRITE',
+                    message=issue[1] if issue else '回填前复核取得本轮完整聚合报告，参数校验已通过')
+                recovered = self._automation_apply_manifest_attribution_fallback_sync(recovered)
+            if not confirm_detection_process(proof['pid'], package, recorder.device_serial, adb=get_adb_path()):
+                return detection
+        elif recovered['fields'].get('_max_restart_revalidated'):
             with operation_budget(10):
                 recovered = self._automation_apply_manifest_attribution_fallback_sync(recovered)
         else:
@@ -6495,7 +6969,6 @@ class APKToolApp:
                 or stop and stop.is_set()):
             return detection
         if recovered['fields'].get('_max_restart_revalidated') and recovered.get('code') == 'AF_KEY_EMPTY':
-            from adb_pusher import bound_adb_serial
             from appsflyer_supplement import complete_af_key_lookup
             with bound_adb_serial(recorder.device_serial):
                 recovered = complete_af_key_lookup(recovered, get_adb_path(), uid,
@@ -6509,6 +6982,7 @@ class APKToolApp:
             from terminal_detection import confirm_restart_process
             if not confirm_restart_process(recovered['fields'], package, recorder.device_serial, adb=get_adb_path()):
                 return detection
+        if late_report or recovered['fields'].get('_max_restart_revalidated'):
             final_archive = recorder.snapshot()
             if (final_archive.get('status') != 'recording' or final_archive.get('had_interruptions')
                     or final_archive.get('gaps') or final_archive.get('uid') != str(uid)
@@ -6529,15 +7003,15 @@ class APKToolApp:
     ) -> dict:
         """Classify low-install packages whose mediation evidence is missing."""
         detection = dict(detection or {})
-        if detection.get('code') in DETECTION_REVIEW_CODES:
-            return detection
+        detection = prepare_empty_setup_download_review(detection)
         recorder = getattr(self, '_automation_raw_log_archive', None)
-        if should_check_network_dialog(detection):
+        if should_check_network_dialog(detection) or detection.get('code') in {
+                'DETECTION_REPORT_INCOMPLETE', 'DETECTION_STAGE_TIMEOUT'}:
             archive = recorder.snapshot() if recorder is not None else {}
             if not isinstance(archive, dict):
                 archive = {}
             if (archive.get('had_interruptions') or archive.get('gaps') or archive.get('status') in {
-                    'stream_ended', 'write_failed', 'finalize_failed', 'size_limit_reached'}
+                    'recovering', 'stream_ended', 'write_failed', 'finalize_failed', 'size_limit_reached'}
                     or getattr(self, '_automation_archive_start_error', None)):
                 from detection_review_notes import archive_failure
                 result = detection_review(detection.get('fields'), 'DETECTION_LOG_INCOMPLETE',
@@ -6545,6 +7019,10 @@ class APKToolApp:
                 result['fields']['_raw_log_archive'] = archive
                 self._automation_report_event('detection_log_incomplete', details=archive)
                 return result
+        if detection.get('code') == 'DETECTION_REPORT_INCOMPLETE':
+            detection = self._automation_recheck_before_failure_sync(detection)
+        if detection.get('code') in DETECTION_REVIEW_CODES:
+            return detection
         report_key = getattr(self, '_automation_report_path', '') or str(getattr(self, '_automation_context_version', ''))
         if report_key and should_check_network_dialog(detection):
             if getattr(self, '_foreground_checked_for', None) != report_key:
@@ -6644,7 +7122,7 @@ class APKToolApp:
                 self._automation_log,
                 f"{installs_result.get('message', '下载量读取失败')}；保留原检测结论",
             )
-            return detection
+            return finish_empty_setup_download_review(detection)
 
         fields["_google_play_installs"] = int(installs_result.get("installs") or 0)
         fields["_google_play_installs_text"] = str(
@@ -6670,7 +7148,7 @@ class APKToolApp:
                 self._automation_log,
                 f"下载量为 {fields['_google_play_installs_text']}，未达到疑似白包条件",
             )
-        return detection
+        return finish_empty_setup_download_review(detection)
 
     def _automation_complete_foreground_review_sync(self):
         fields = self._automation_fields or {}
@@ -6682,19 +7160,43 @@ class APKToolApp:
             FOREGROUND_REVIEW_CODE,
             result['message'] + ('\n' + '\n'.join(history) if history else '')
             + '\n包名：' + self._automation_current_package_name(),
-            FOREGROUND_REVIEW_STATUS,
+            specific_review_status(FOREGROUND_REVIEW_CODE, fields=fields),
         )
         return False
 
     def _automation_complete_detection_review_sync(self, result):
-        from detection_review_notes import LOG_STATUS, SUPPLEMENT_STATUS
+        from detection_review_notes import LOG_STATUS, SUPPLEMENT_STATUS, detector_stall_scope, detector_stall_signature
+        stop = self.__dict__.get('_automation_stop_event')
+        if result.get('code') == 'DETECTION_REPORT_INCOMPLETE' and stop is not None and stop.is_set():
+            return False
+        stalls = self.__dict__.get('_automation_detector_stalls')
+        if self.__dict__.get('_automation_batch_active') and stalls is not None and result.get('code') == 'DETECTION_REPORT_INCOMPLETE':
+            fields = result.get('fields') or {}
+            scope = detector_stall_scope(self.__dict__.get('_automation_raw_log_archive'),
+                                         self._automation_current_package_name(), self._cached_uid)
+            if scope and (signature := detector_stall_signature(fields)):
+                stalls[scope] = (signature, fields['_detector_progress']['pid'], time.monotonic())
+                if len(stalls) > 128:
+                    stalls.pop(next(iter(stalls)))
         status = {'DETECTION_STAGE_TIMEOUT':'检测超时待复检', 'GOOGLE_LOGIN_REVIEW':'Google登录待人工确认',
+                  'DETECTION_REPORT_INCOMPLETE':'参数提取异常',
                   'DETECTION_LOG_INCOMPLETE':LOG_STATUS, 'DETECTION_SUPPLEMENT_FAILED':SUPPLEMENT_STATUS,
                   'DETECTION_SDK_ENVIRONMENT_REVIEW':'SDK环境待复检',
                   'INJECTION_NETWORK_REVIEW':'注入网络异常待复检',
                   'APP_LAUNCH_ENTRY_REVIEW':'启动入口待复检',
-                  'DETECTION_RETRY_CHANGED':'自动化检测异常'}.get(
-            result.get('code'), '自动化检测异常')
+                  'DETECTION_RETRY_CHANGED':specific_review_status(
+                      'DETECTION_RETRY_CHANGED', result.get('message'), result.get('fields'))}.get(
+            result.get('code'), automation_failure_status(result.get('code'), result.get('message')))
+        if result.get('code') == 'DETECTION_STAGE_TIMEOUT':
+            summary, details = format_detection_timeout_evidence(result.get('fields') or {})
+            if summary:
+                self._automation_comment_review(
+                    result['code'],
+                    '\n'.join([result['message'], summary, *details,
+                               '包名：' + self._automation_current_package_name()]),
+                    status, display_status=f'{status} · {summary}',
+                )
+                return False
         if result.get('code') == 'DETECTION_RETRY_CHANGED':
             # Preserve parameter candidates in the normal task description;
             # the current backend fields remain untouched and fail validation.
@@ -6705,6 +7207,11 @@ class APKToolApp:
             except Exception as exc:
                 self._safe_after(0, self._automation_log, f'各轮检测证据回填 Asana 描述失败：{exc}')
             result = dict(result, message=result['message'] + '\n' + format_detection_review_evidence(self._automation_fields))
+        if result.get('code') == ART_RUNTIME_REVIEW_CODE:
+            self._automation_comment_review(result['code'],
+                result['message'] + '\n包名：' + self._automation_current_package_name(),
+                ART_RUNTIME_REVIEW_STATUS, write_comment=False)
+            return False
         self._automation_comment_review(result['code'],
             result['message'] + '\n包名：' + self._automation_current_package_name(), status)
         return False
@@ -6789,6 +7296,80 @@ class APKToolApp:
         self._safe_after(0, self._automation_set_status, '设备异常，待恢复后复检', '#ef6c00')
         return True
 
+    def _automation_handle_unconfirmed_launch_sync(self, result, *, submission=None, resume_clear=False):
+        """Close a terminal launch failure before reporting the adaptation outcome."""
+        code = 'APP_LAUNCH_NOT_CONFIRMED'
+        if result.get('ok') or result.get('code') != code:
+            return False
+        if self._automation_stop_event.is_set():
+            return True
+        package = self._automation_current_package_name()
+        detail = str(result.get('message') or '').strip()
+        expected_record = None
+        restore_record = None
+        replay_displayed = any((result.get(kind) or {}).get('displayed')
+                               for kind in ('interstitial', 'rewarded'))
+        if submission and submission.get('ok') and not replay_displayed:
+            from backend_write_guard import BackendWriteJournal
+            from automation_adaptation import derive_backend_submit_url
+            try:
+                endpoint = derive_backend_submit_url(self.cp_adapt_api_url_var.get().strip())
+                initial = submission.get('snapshot_path')
+                last = self.__dict__.get('_automation_last_backend_receipt') or initial
+                records = BackendWriteJournal().provisional_aggregation_record(
+                    endpoint, package, initial, last)
+                if records:
+                    restore_record, expected_record = records
+            except (OSError, ValueError):
+                pass
+        cleared = None
+        if (expected_record is not None or resume_clear) and private_feature_enabled('backend_submission'):
+            cleared = clear_backend_adaptation_via_api(
+                package,
+                api_url=self.cp_adapt_api_url_var.get().strip(),
+                x_token=self.cp_adapt_x_token_var.get().strip(),
+                token=self.cp_adapt_token_var.get().strip(),
+                user_name=self.cp_adapt_assign_var.get().strip() or 'rain',
+                note=LAUNCH_UNCONFIRMED_NOTE, aggregation_only=True,
+                expected_record=expected_record, restore_record=restore_record, resume_only=resume_clear,
+                stop_event=self._automation_stop_event,
+                cache_context={'kind': 'launch_unconfirmed', 'appid': self._automation_current_appid(),
+                               'provisional': True},
+            )
+        if cleared is not None:
+            self._automation_report_event('backend_launch_failure_clear',
+                status='success' if cleared.get('ok') else 'failed',
+                details={'code': cleared.get('code'), 'snapshot_path': cleared.get('snapshot_path')})
+        message = f'{LAUNCH_UNCONFIRMED_NOTE}\n包名：{package}'
+        if detail and detail != LAUNCH_UNCONFIRMED_NOTE:
+            message += '\n' + detail
+        if (self.__dict__.get('_automation_batch_device_profile') or {}).get('is_g99'):
+            message += '\nG99复核：未取得该包的崩溃堆栈，待人工复检。'
+        runtime = result.get('runtime') or {}
+        detected = result.get('fields') or {}
+        reason = str(runtime.get('reason') or detected.get('_runtime_reason') or '').strip()
+        summary = str(runtime.get('summary') or detected.get('_runtime_summary') or '').strip()
+        if reason:
+            message += '\n运行状态说明：' + reason
+        if summary:
+            message += '\n关键运行日志：\n' + summary
+        if cleared and cleared.get('ok'):
+            self._automation_fields = launch_unconfirmed_fields(cleared.get('backend_record') or {})
+            self._automation_replay_id_candidates = {}
+            self._safe_after(0, self._automation_render_fields,
+                             self._automation_fields, self._automation_context_version)
+            if self._automation_current_task_gid():
+                try:
+                    self._automation_fill_asana_sync(allow_missing_aggregation=True,
+                        allow_unsupported_attribution=True, terminal_note=LAUNCH_UNCONFIRMED_NOTE)
+                except Exception as exc:
+                    message += '\nAsana 描述同步失败：' + str(exc)
+        elif cleared is not None:
+            message += '\n后台清空未确认：' + str(cleared.get('message') or '')
+        self._automation_comment_review(code, message, '启动未确认，待人工复检',
+                                        write_comment=bool(cleared and cleared.get('ok')))
+        return True
+
     def _automation_extract_fields(self):
         if not self._automation_access_allowed():
             return False
@@ -6810,6 +7391,7 @@ class APKToolApp:
                 initial_fields = self._automation_prepare_detection_sync()
                 runtime_monitor = PackageRuntimeMonitor(
                     self._automation_current_package_name(),
+                    launch_started_at=self.__dict__.get('_automation_launch_started_at'),
                     auto_recover_anr=True,
                     on_event=lambda text: self._safe_after(
                         0, self._automation_log, f"ADB | {text}"
@@ -6824,10 +7406,12 @@ class APKToolApp:
                         0, self._automation_log, text
                     ),
                     runtime_check=runtime_monitor.poll,
-                    runtime_reset=runtime_monitor.reset,
+                    runtime_reset=lambda: runtime_monitor.reset(
+                        launch_started_at=self.__dict__.get('_automation_launch_started_at')),
                     before_restart=self._automation_reset_detection_log_window,
                     final_extract_fields=lambda: self._automation_extract_logcat_fields(final_only=True),
                     final_supplement_fields=lambda: self._automation_extract_logcat_fields(force_supplements=True),
+                    initial_phase_budget=self.__dict__.pop('_automation_initial_detection_budget', None),
                 )
                 result = reconcile_detection_result(result)
                 result = self._automation_enrich_launch_failure_sync(result)
@@ -6853,6 +7437,10 @@ class APKToolApp:
                         data,
                         context_version,
                     )
+                if (result.get('code') == 'AGGREGATION_RESULT_INCOMPLETE'
+                        and data.get('_admob_prefs_pending_validation')):
+                    if APKToolApp._automation_maybe_multiplatform_sync(self, allow_admob_preferences=True) is not None:
+                        return
                 if result.get("ok"):
                     self._safe_after(
                         0, self._automation_log, result.get("message", "聚合参数提取完成")
@@ -6891,6 +7479,8 @@ class APKToolApp:
                 if trial is not None:
                     return
                 if self._automation_handle_launch_device_failure_sync(result):
+                    return
+                if self._automation_handle_unconfirmed_launch_sync(result):
                     return
                 if result.get('code') in DETECTION_REVIEW_CODES:
                     self._automation_complete_detection_review_sync(result)
@@ -7032,7 +7622,7 @@ class APKToolApp:
                     self._automation_requeue_missing_package(str(exc))
                 else:
                     message = f"聚合参数提取失败: {exc}"
-                    self._automation_mark_failed(message)
+                    self._automation_mark_failed(message, code="AUTOMATION_PREPARE_FAILED")
                     self._automation_finish_report(
                         "failed", "AUTOMATION_PREPARE_FAILED", message
                     )
@@ -7186,6 +7776,7 @@ class APKToolApp:
     def _automation_submit_backend_sync(
         self, *, allow_unsupported_attribution: bool = False
     ) -> dict:
+        self.__dict__.pop('_automation_replay_candidate_receipt', None)
         self._automation_set_batch_stage("提交适配后台")
         if not private_feature_enabled("backend_submission"):
             return {
@@ -7196,9 +7787,13 @@ class APKToolApp:
         if not self._automation_fields:
             raise ValueError("请先提取并校对聚合参数")
         last_result = {}
+        attempts = 0
+        report_scope = (self.__dict__.get('_automation_report_path'),
+                        self.__dict__.get('_automation_context_version'))
 
         def _submit():
-            nonlocal last_result
+            nonlocal last_result, attempts
+            attempts += 1
             trial_options = {}
             if self.__dict__.get('_automation_missing_af_key_trial_package') == self._automation_current_package_name():
                 trial_options['allow_missing_af_key'] = True
@@ -7240,9 +7835,16 @@ class APKToolApp:
                 on_retry=_on_retry,
                 stop_event=self._automation_stop_event,
             )
+            self._automation_last_backend_receipt = submitted.get('snapshot_path') if submitted.get('ok') else None
+            if attempts == 1 and self._automation_last_backend_receipt:
+                # A prior attempt may have committed before a timeout. Its
+                # retry receipt cannot establish the original configuration.
+                self._automation_replay_candidate_receipt = (*report_scope, self._automation_last_backend_receipt)
             self._automation_report_event(
                 "backend_submitted",
-                status="success" if submitted.get("ok") else "failed",
+                status=("success" if submitted.get("ok")
+                        else "skipped" if is_backend_package_missing(submitted.get("code"), submitted.get("message"))
+                        else "failed"),
                 details={"code": str(submitted.get("code") or "")[:80],
                          "snapshot_path": str(submitted.get("snapshot_path") or "")},
             )
@@ -7293,6 +7895,14 @@ class APKToolApp:
         intent = saved.get('cache_intent') or {}
         if not isinstance(context, dict) or not isinstance(intent, dict):
             return None
+        if (context.get('kind') == 'launch_unconfirmed'
+                and context.get('provisional') is True
+                and intent.get('note') == LAUNCH_UNCONFIRMED_NOTE
+                and context.get('appid') == self._automation_current_appid()
+                and intent.get('user_name') == (self.cp_adapt_assign_var.get().strip() or 'rain')):
+            self._automation_handle_unconfirmed_launch_sync(
+                {'code': 'APP_LAUNCH_NOT_CONFIRMED'}, resume_clear=True)
+            return False
         if (context.get('kind') != 'suspected_white' or intent.get('note') != WHITE_PACKAGE_BACKEND_NOTE
                 or context.get('appid') != self._automation_current_appid()
                 or intent.get('user_name') != (self.cp_adapt_assign_var.get().strip() or 'rain')
@@ -7575,8 +8185,33 @@ class APKToolApp:
         return False
 
     def _automation_comment_failure(self, code: str, message: str):
-        code = str(code or "AUTOMATION_FAILED").strip().upper()
-        message = str(message or "自动化执行失败").strip()
+        code = str(code or TOOL_ERROR_CODE).strip().upper()
+        message = str(message or "错误原因未记录，请检查本轮日志").strip()
+        package_name = self.__dict__.get("_automation_active_package_name")
+        if code == "APP_CRASHED" and package_name:
+            recorder = getattr(self, "_automation_raw_log_archive", None)
+            batch_profile = getattr(self, "_automation_batch_device_profile", None) or {}
+            watch_context = getattr(self, "_process_watch_context", None) or {}
+            cache_note = self._save_google_crash_apks(
+                package_name,
+                getattr(recorder, "device_serial", None) or batch_profile.get("serial") or watch_context.get("serial"),
+            )
+            if cache_note:
+                self._safe_after(0, self._automation_log, cache_note)
+                message += f"\n{cache_note}"
+        if is_backend_package_missing(code, message):
+            self._automation_task_outcome = 'not_adapted'
+            self._automation_comment_business_outcome(BACKEND_PACKAGE_NOT_FOUND, message)
+            self._safe_after(0, self._automation_set_status, PACKAGE_DELISTED_STATUS, '#ef6c00')
+            if self._automation_precheck_item_id:
+                self._safe_after(0, self._set_precheck_task_status,
+                                 self._automation_precheck_item_id, PACKAGE_DELISTED_STATUS)
+            return
+        if code in TOOL_ERROR_CODES:
+            self._automation_comment_review(
+                TOOL_ERROR_CODE, message, automation_failure_status(TOOL_ERROR_CODE, message)
+            )
+            return
         self._automation_last_result_code = code
         self._automation_last_result_message = message
         if self._automation_batch_active and should_defer_automation_failure(
@@ -7607,6 +8242,7 @@ class APKToolApp:
                     "等待重试",
                 )
             return
+        self._automation_mark_failed(message, code=code)
         self._automation_finish_report(
             "skipped" if code == "APPLOVIN_SDK_KEY_EMPTY" else "failed", code, message
         )
@@ -7622,7 +8258,8 @@ class APKToolApp:
             self._safe_after(0, self._automation_log, f"Asana 评论失败: {exc}")
 
     def _automation_comment_review(
-        self, code: str, comment: str, status: str
+        self, code: str, comment: str, status: str, *, write_comment: bool = True,
+        display_status: str = '',
     ) -> None:
         """Save an inconclusive result without recording an adaptation failure."""
         code = str(code or "REPLAY_NOT_TRIGGERED").strip().upper()
@@ -7633,7 +8270,7 @@ class APKToolApp:
         self._automation_deferred_failure = None
         self._automation_finish_report("needs_review", code, message)
         self._safe_after(
-            0, self._automation_set_status, status, "#ef6c00"
+            0, self._automation_set_status, display_status or status, "#ef6c00"
         )
         self._safe_after(0, self._automation_log, message)
         if self._automation_precheck_item_id:
@@ -7641,7 +8278,7 @@ class APKToolApp:
                 0, self._set_precheck_task_status,
                 self._automation_precheck_item_id, status,
             )
-        task_gid = self._automation_current_task_gid()
+        task_gid = self._automation_current_task_gid() if write_comment else ''
         if not task_gid:
             return
         try:
@@ -7664,6 +8301,8 @@ class APKToolApp:
             "REPLAY_NOT_TRIGGERED", "REPLAY_UNVERIFIED", *REPLAY_BUDGET_CODES,
         }:
             return False
+        if self.__dict__.get('manual_replay_status_var') is not None:
+            self._safe_after(0, self._render_replay_failure, replay)
         code = (
             "REPLAY_NOT_TRIGGERED"
             if raw_code == "REPLAY_NOT_TRIGGERED" else "REPLAY_UNVERIFIED"
@@ -7696,6 +8335,9 @@ class APKToolApp:
     def _automation_handle_replay_environment(self, replay: dict) -> bool:
         """Keep replay transport/injection problems out of business failures."""
         code = str(replay.get("code") or "").strip().upper()
+        if (self.__dict__.get('manual_replay_status_var') is not None
+                and (code in REPLAY_ENVIRONMENT_FAILURE_CODES or code == 'REPLAY_CANCELLED')):
+            self._safe_after(0, self._render_replay_failure, replay)
         if code == "REPLAY_CANCELLED":
             self._automation_last_result_code = code
             self._automation_last_result_message = "用户已停止广告回放"
@@ -7773,6 +8415,10 @@ class APKToolApp:
             self._safe_after(0, self._automation_log, f"Asana 评论失败: {exc}")
 
     def _automation_comment_success(self, result: dict):
+        if not result.get('ok') or not any((result.get(k) or {}).get('displayed')
+                                           for k in ('interstitial', 'rewarded')):
+            self._safe_after(0, self._automation_log, '未确认真实广告展示，未生成成功记录或同步任务')
+            return
         task_gid = self._automation_current_task_gid()
         package_name = self._automation_current_package_name()
         code = (
@@ -7790,24 +8436,38 @@ class APKToolApp:
             code,
             result.get("message", "聚合广告回放成功"),
         )
+        store = self.__dict__.get('_automation_report_store')
+        path = self.__dict__.get('_automation_report_path')
+        if store is not None and path:
+            saved = store.load(path)
+            if (not saved or saved.get('status') != 'success' or saved.get('result_code') != code
+                    or saved.get('package_name') != package_name or saved.get('task_gid') != task_gid):
+                self._safe_after(0, self._render_replay_sync_state,
+                    dict(package=package_name, status='local_failed', result=result))
+                return
         self._automation_write_sheet_outcome_sync(
             "success",
             result.get("message", "聚合广告回放成功"),
         )
         if not task_gid:
+            self._safe_after(0, self._render_replay_sync_state,
+                dict(package=package_name, status='no_task', result=result))
             return
         interstitial = result.get("interstitial") or {}
         rewarded = result.get("rewarded") or {}
         lines = ["聚合适配完成", f"包名：{package_name}"]
+        fields = self.__dict__.get('_automation_fields') or {}
+        if fields.get('_af_key_missing_replay_verified'):
+            lines.append(missing_af_key_replay_success_note(fields))
         from replay_reporting import replay_progress_lines
         lines.extend(replay_timing_lines(result) + prior_display_lines(result) + replay_progress_lines(result))
-        if (self.__dict__.get('_automation_fields') or {}).get('_af_key_missing_replay_verified'):
-            lines.append('af_key仍为空；本轮目标广告真实展示已验证，按正常聚合适配通过')
         for label, state in (("插屏广告", interstitial), ("激励视频", rewarded)):
             if state.get("displayed"):
                 outcome = "回放成功"
             elif not state.get("required"):
                 outcome = "未配置"
+            elif detail := replay_failure_detail(state):
+                outcome = detail + "，未确认展示"
             elif state.get("request_observed") is False:
                 outcome = "未观察到目标广告请求，未验证"
             else:
@@ -7815,6 +8475,23 @@ class APKToolApp:
             lines.append(f"{label}：{outcome}")
         if result.get("partial_success"):
             lines.append("判定：已有一种目标广告真实展示，按单类型成功规则计为聚合适配通过")
+        if store is not None and path:
+            job = None
+            try:
+                job = queue_replay_sync(store, path, code, '\n'.join(lines), result)
+                self._safe_after(0, self._render_replay_sync_state, job)
+                job = deliver_replay_sync(store, job, lambda gid, c, text:
+                    add_automation_comment_once(self._automation_asana_client(), gid, c, text))
+                self._safe_after(0, self._render_replay_sync_state, job)
+                self._safe_after(0, self._automation_log,
+                    '聚合适配成功已同步 Asana' if job['status'] == 'synced' else
+                    '回放成功已保存在本地；Asana同步未完成，可点击“重试同步”')
+            except (OSError, ValueError) as exc:
+                self._safe_after(0, self._render_replay_sync_state,
+                    dict(job, status='failed') if job is not None else
+                    dict(package=package_name, status='local_failed', result=result))
+                self._safe_after(0, self._automation_log, '回放成功；同步记录保存失败：'+str(exc))
+            return
         try:
             created = add_automation_comment_once(
                 self._automation_asana_client(),
@@ -7886,10 +8563,7 @@ class APKToolApp:
             )
 
     def _automation_mark_failed(self, message: str, *, code: str = ""):
-        failure_status = {
-            "AF_KEY_EMPTY": "af_key为空",
-            "APPLOVIN_SDK_KEY_EMPTY": "AppLovin SDK Key为空，暂不适配",
-        }.get(str(code or "").strip().upper(), "自动化失败")
+        failure_status = automation_failure_status(code, message)
         self._safe_after(0, self._automation_set_status, failure_status, "#e53935")
         self._safe_after(0, self._automation_log, message)
         if self._automation_precheck_item_id:
@@ -8113,7 +8787,8 @@ class APKToolApp:
                     allow_missing_aggregation=True, terminal_note=terminal_note)
             except Exception as exc:
                 message += f'\nAsana描述同步未完成：{exc}'
-            self._automation_comment_review('BACKEND_CLEAR_CACHE_PENDING', message, '后台缓存待同步')
+            self._automation_comment_review('BACKEND_CLEAR_CACHE_PENDING', message,
+                automation_failure_status('BACKEND_CLEAR_CACHE_PENDING', message))
             return False
         if not submit.get("ok"):
             submit_message = submit.get("message", "后台备注提交失败")
@@ -8552,6 +9227,8 @@ class APKToolApp:
         required_types: set[str] | None = None,
         timeout_seconds: int | None = None,
     ) -> dict:
+        if self._workflow_pause_requested() and not self._automation_wait_if_paused():
+            return {'ok': False, 'code': 'REPLAY_CANCELLED', 'message': '用户已停止广告回放'}
         journal = app_data_dir() / 'admob_compatibility_pending.json'
         if journal.exists() and not recover_admob_compatibility(get_adb_path(), journal):
             return {'ok': False, 'code': ADMOB_RESTORE_FAILED,
@@ -8658,7 +9335,8 @@ class APKToolApp:
             self._safe_after(0, self._admob_compatibility_state_changed, 'baseline')
         result = replay()
         enabled = (bool(option.get()) and self.__dict__.get('_admob_compatibility_package') == package_name
-                   and (current_replay_budget() is None or current_replay_budget().remaining >= 10)) if option is not None else False
+                   and (current_replay_budget() is None or current_replay_budget().remaining >=
+                        minimum_start_budget(result, expectation.required_types))) if option is not None else False
         if option is not None and option.get() and not enabled:
             compatibility_state('skipped', {'reason': 'package_or_budget'})
         result = run_admob_compatibility_trial(result, replay,
@@ -8700,6 +9378,16 @@ class APKToolApp:
             return []
 
     def _automation_replay_with_id_rotation_sync(self) -> dict:
+        verification_started = time.monotonic()
+        handoff = APKToolApp._automation_detection_display_sync(self, reuse=True)
+        if handoff is not None:
+            result = dict(handoff['result'], replay_timing={
+                'total_elapsed_seconds': round(time.monotonic() - verification_started, 3),
+                'rounds': []})
+            self._automation_report_event('replay_attempt', status='success',
+                details={**replay_snapshot(result, round_number=1),
+                         'source': 'same_run_detection_display_handoff'})
+            return result
         timeline = getattr(self, '_automation_stage_timeline', None)
         paused = timeline.paused_seconds if timeline else lambda: 0
         prior = APKToolApp._automation_prior_display_evidence_sync(self)
@@ -8713,6 +9401,106 @@ class APKToolApp:
                 'code': result.get('code'), 'rotation': result.get('rotation') or {},
                 'replay_timing': result['replay_timing'], 'prior_display_evidence': prior})
             return result
+
+    def _automation_detection_display_sync(self, fields=None, *, reuse=False):
+        """Read-only handoff; any uncertainty falls back to normal replay."""
+        from automation_adaptation import build_backend_submission_payload, derive_backend_submit_url
+        from detection_display_handoff import (handoff_identity, current_process_crashed,
+                                               unchanged_backend_receipt)
+        fields = fields if fields is not None else self.__dict__.get('_automation_fields') or {}
+        recorder = self.__dict__.get('_automation_raw_log_archive')
+        report = self.__dict__.get('_automation_report_path')
+        stop = self.__dict__.get('_automation_stop_event')
+        if (not isinstance(recorder, RawLogArchive) or not report or stop is None or stop.is_set()
+                or (app_data_dir() / 'admob_compatibility_pending.json').exists()):
+            return None
+        option = self.__dict__.get('admob_compatibility_var')
+        if option is not None and option.get():
+            return None
+        package = self._automation_current_package_name()
+        appid = self._automation_current_appid()
+        started = self.__dict__.get('_automation_launch_started_at')
+        archive = recorder.snapshot()
+        if (not isinstance(started, (int, float)) or started <= 0
+                or recorder.package != package or not recorder.device_serial
+                or recorder.path.name != Path(report).stem + '.logcat.log'
+                or recorder.path.parent.name != Path(report).parent.name
+                or archive.get('uid') != str(recorder.uid)
+                or archive.get('device_serial') != recorder.device_serial
+                or archive.get('status') != 'recording' or archive.get('had_interruptions')
+                or archive.get('gaps')):
+            return None
+        identity = handoff_identity(fields, package)
+        if identity is None or not prior_display_matches(recorder.display_observations(), fields):
+            return None
+        scope = (str(report), self.__dict__.get('_automation_context_version'), package, appid,
+                 str(recorder.uid), recorder.device_serial, started, identity)
+        previous = self.__dict__.get('_automation_detection_display_handoff')
+        try:
+            late_display = reuse and previous is None
+            if reuse and previous is not None and previous['scope'] != scope:
+                return None
+            if late_display:
+                receipt = self.__dict__.get('_automation_replay_candidate_receipt')
+                if (not receipt or receipt[:2] != (report, scope[1])
+                        or not unchanged_backend_receipt(receipt[2], fields=fields, package=package,
+                            endpoint=derive_backend_submit_url(self.cp_adapt_api_url_var.get().strip()),
+                            not_before=started)):
+                    return None
+            lines = recorder.detection_lines()
+            if current_process_crashed(lines, package, fields['_detector_pid']):
+                return None
+            # The earlier handoff or the unchanged receipt confirms the
+            # configuration before submission. Also verify the live backend.
+            checked = verify_backend_for_replay_via_api(fields, package,
+                api_url=self.cp_adapt_api_url_var.get().strip(),
+                x_token=self.cp_adapt_x_token_var.get().strip(),
+                token=self.cp_adapt_token_var.get().strip(),
+                allow_missing_af_key=(detection_field_issue(fields) or ('',))[0] == 'AF_KEY_EMPTY',
+                timeout_seconds=4)
+            if not checked.get('ok') or stop.is_set():
+                return None
+            payload = build_backend_submission_payload(dict(fields), package)
+            expectation = ReplayExpectation.from_values(payload.get('aggr_chaping_id'),
+                payload.get('aggr_jilishipin_id'), fields.get('最终判断'))
+            result = check_current_device_replay(get_adb_path(), package, appid, recorder.uid,
+                expectation, not_before=started, expected_serial=recorder.device_serial,
+                captured_lines=lines, stop_event=stop)
+            if (not result or not result.get('ok') or stop.is_set()
+                    or str((result.get('current_display_verification') or {}).get('pid'))
+                       != str(fields['_detector_pid'])):
+                return None
+            if reuse and previous is not None and result['current_display_verification']['pid'] != previous['pid']:
+                return None
+            after = recorder.snapshot()
+            if (self.__dict__.get('_automation_report_path') != report
+                    or self.__dict__.get('_automation_context_version') != scope[1]
+                    or self._automation_current_package_name() != package
+                    or self._automation_current_appid() != appid
+                    or self.__dict__.get('_automation_raw_log_archive') is not recorder
+                    or recorder.uid != scope[4] or recorder.device_serial != scope[5]
+                    or handoff_identity(fields, package) != identity
+                    or late_display and self.__dict__.get('_automation_replay_candidate_receipt') != receipt
+                    or after.get('status') != 'recording' or after.get('had_interruptions')
+                    or after.get('gaps') or stop.is_set()
+                    or current_process_crashed(recorder.detection_lines(), package, fields['_detector_pid'])):
+                return None
+            proof = {'verified': True, 'scope': scope,
+                     'pid': result['current_display_verification']['pid'], 'result': result}
+            if not reuse:
+                self._automation_detection_display_handoff = proof
+            else:
+                self.__dict__.pop('_automation_detection_display_handoff', None)
+                self.__dict__.pop('_automation_replay_candidate_receipt', None)
+                result.update(detection_display_reused=True,
+                    message='已复核本轮同进程目标广告真实展示，后台参数及设备配置一致，无需重复启动')
+            self._automation_report_event('detection_display_reused' if reuse else 'detection_display_handoff',
+                details={'pid': proof['pid'], 'code': result['code'],
+                         'backend_verified': True, 'replay_accepted': reuse,
+                         'unchanged_backend_receipt_used': late_display})
+            return proof
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return None
 
     def _automation_replay_with_id_rotation_bounded_sync(self, budget, *, round_records=None) -> dict:
         """Replay candidates, accepting the first real displayed format.
@@ -8771,6 +9559,8 @@ class APKToolApp:
         failed_ids = {kind: {'internal': set(), 'no_fill': set()} for kind in configured}
         attempted_ids = {kind: set() for kind in configured}
         last_states = {}
+        max_load_diagnostics = []
+        max_scheduler_blocks = []
 
         def review(reason, code=REPLAY_BUDGET_REVIEW):
             remaining = {kind: [unit for unit in candidates[kind] if unit not in attempted_ids[kind]]
@@ -8807,17 +9597,20 @@ class APKToolApp:
             )
 
         while not self._automation_stop_event.is_set():
+            if self._workflow_pause_requested() and not self._automation_wait_if_paused():
+                break
             pending = configured - set(locked) - exhausted
             if not pending:
                 break
-            if attempts >= REPLAY_MAX_ROUNDS or budget.remaining < 10:
-                return review('本次回放达到3轮或6分钟预算，保留参数及剩余候选待验证')
+            if attempts >= REPLAY_MAX_ROUNDS or budget.remaining < minimum_start_budget(last_result, pending):
+                return review('本次回放达到轮数上限或剩余预算不足以完成启动、首次触发及请求观察，保留参数待验证')
             attempts += 1
             for kind in pending:
                 attempted_ids[kind].add(candidates[kind][indexes[kind]])
             # Reserve time for other candidates. The shared deadline also
             # applies to request grace and optional compatibility callbacks.
-            round_timeout = max(10, min(MULTI_ID_ROUND_SECONDS, int(budget.remaining)))
+            round_timeout = max(10, min(max(MULTI_ID_ROUND_SECONDS,
+                int(minimum_start_budget(last_result, pending)) + 1), int(budget.remaining)))
             round_started = budget.elapsed
             if attempts == 1:
                 if has_multiple_ids:
@@ -8843,6 +9636,17 @@ class APKToolApp:
             if self._automation_stop_event.is_set() and terminal_code != ADMOB_RESTORE_FAILED:
                 result = dict(result, ok=False, code='REPLAY_CANCELLED', message='用户已停止广告回放')
             result = accept_single_format_replay(result)
+            if result.get('max_load_diagnostics'):
+                max_load_diagnostics.extend(
+                    dict(row, round=attempts) for row in result['max_load_diagnostics'])
+                max_load_diagnostics = max_load_diagnostics[-16:]
+            if max_load_diagnostics:
+                result = dict(result, max_load_diagnostics=list(max_load_diagnostics))
+            if result.get('max_scheduler_blocks'):
+                max_scheduler_blocks.extend(dict(row, round=attempts) for row in result['max_scheduler_blocks'])
+                max_scheduler_blocks = max_scheduler_blocks[-8:]
+            if max_scheduler_blocks:
+                result = dict(result, max_scheduler_blocks=list(max_scheduler_blocks))
             if round_records is not None:
                 round_records.append({'round':attempts, 'code':result.get('code'),
                                       'listen_seconds':result.get('elapsed_seconds'),
@@ -8873,6 +9677,8 @@ class APKToolApp:
                 return result
             if result.get('code') in REPLAY_BUDGET_CODES:
                 return review(result.get('message') or '本次回放预算已用尽，待验证', result['code'])
+            if result.get('code') == 'APP_LAUNCH_NOT_CONFIRMED' and locked:
+                return {**result, **locked}
             if not result.get('ok') and result.get('code') not in {'REPLAY_TIMEOUT', 'REPLAY_NOT_TRIGGERED'}:
                 return result
             if result.get("action_success"):
@@ -8919,8 +9725,9 @@ class APKToolApp:
             changed: list[str] = []
             retrying: list[str] = []
             # Never publish the next ID unless another replay round can run.
-            if attempts >= REPLAY_MAX_ROUNDS or budget.remaining < 10:
-                return review('本次回放达到3轮或6分钟预算，保留参数及剩余候选待验证')
+            if attempts >= REPLAY_MAX_ROUNDS or budget.remaining < minimum_start_budget(
+                    last_result, configured - set(locked) - exhausted):
+                return review('本次回放达到轮数上限或剩余预算不足以完成启动、首次触发及请求观察，保留参数待验证')
             for ad_type in configured - set(locked) - exhausted:
                 state = dict(result.get(ad_type) or {})
                 if (
@@ -8972,6 +9779,8 @@ class APKToolApp:
                 self._automation_context_version,
             )
             if changed:
+                if self._workflow_pause_requested() and not self._automation_wait_if_paused():
+                    break
                 self._automation_fill_asana_sync()
                 submit = self._automation_submit_backend_sync()
                 self._safe_after(0, self._automation_log, submit.get("message", ""))
@@ -9025,8 +9834,9 @@ class APKToolApp:
             self._automation_log(line)
         if result.get("ok"):
             self._automation_log(result.get("message", "聚合广告回放成功"))
-            self._automation_set_status("聚合适配成功", "#2e7d32")
-            if (result.get('manual_snapshot_sync')
+            label = replay_success_label(result)
+            self._automation_set_status(label, "#2e7d32")
+            if (result.get('manual_snapshot_sync') and not self.__dict__.get('_replay_sync_job')
                     and self.__dict__.get('manual_replay_status_var') is not None
                     and self.pkg_entry.get().strip() == self._automation_current_package_name()
                     and self.appid_entry.get().strip() == self._automation_current_appid()):
@@ -9034,7 +9844,7 @@ class APKToolApp:
                     self._automation_current_package_name() + '：已核验并保存本次回放成功记录')
             if self._automation_precheck_item_id:
                 self._set_precheck_task_status(
-                    self._automation_precheck_item_id, "聚合适配成功"
+                    self._automation_precheck_item_id, label
                 )
             return
         message = result.get("message", "聚合广告回放失败")
@@ -9059,7 +9869,7 @@ class APKToolApp:
         comment_code = result.get("code", "AD_REPLAY_FAILED")
         self._automation_comment_failure(comment_code, comment)
 
-    def _automation_start_replay(self, *, snapshot_only=False):
+    def _automation_start_replay(self, *, snapshot_only=False, snapshot_options=None):
         if not self._automation_access_allowed():
             return False
         if self._automation_running:
@@ -9102,14 +9912,27 @@ class APKToolApp:
 
         def _run():
             try:
-                result = (self._automation_reconcile_current_replay_sync(not_before, allow_loaded_anchor=True)
+                diagnostic = {}
+                options = dict(snapshot_options or {})
+                backend = options.pop('backend', None)
+                snapshot_not_before = max(not_before, options.pop('not_before', 0))
+                if backend is not None and read_manual_max_replay_fields(
+                        package_name, self._automation_active_appid, **backend) != self._automation_fields:
+                    diagnostic.update(code='UNCONFIRMED_PARAMETERS')
+                    result = None
+                else:
+                    result = (self._automation_reconcile_current_replay_sync(snapshot_not_before, allow_loaded_anchor=True,
+                                                                           diagnostics=diagnostic, **options)
                           if snapshot_only else self._automation_reconcile_current_replay_sync(not_before))
                 if result is None:
                     if snapshot_only:
-                        message = '未取得当前包近期完整展示证据；未重启应用，原任务状态保留'
+                        message = replay_check_failure_message(diagnostic)
                         self._automation_finish_report('needs_review', 'CURRENT_REPLAY_NOT_VERIFIED', message)
                         self._safe_after(0, self._automation_log, message)
                         self._safe_after(0, self._automation_set_status, message, '#ef6c00')
+                        status = self.__dict__.get('manual_replay_status_var')
+                        if status is not None:
+                            self._safe_after(0, status.set, package_name + '：' + message)
                         return
                     result = self._automation_replay_with_id_rotation_sync()
                 if self._automation_stop_event.is_set():
@@ -9119,7 +9942,7 @@ class APKToolApp:
                 if result.get("code") == "AGGREGATION_TYPE_CHANGED_DURING_REPLAY":
                     self._automation_handle_replay_type_change_sync(result)
                 elif result.get("ok"):
-                    if not self._automation_confirm_cleanup_after_replay_sync():
+                    if not snapshot_only and not self._automation_confirm_cleanup_after_replay_sync():
                         return
                     if self._automation_stop_event.is_set():
                         self._safe_after(0, self._automation_handle_replay_result,
@@ -9167,22 +9990,30 @@ class APKToolApp:
 
         threading.Thread(target=lambda: run_device_workflow(self, _run), daemon=True).start()
 
-    def _automation_reconcile_current_replay_sync(self, not_before, *, allow_loaded_anchor=False):
+    def _automation_reconcile_current_replay_sync(self, not_before, *, allow_loaded_anchor=False,
+                                                 diagnostics=None, **capture):
         fields = self._automation_fields
         if (is_inferred_aggregation_result(fields) or applovin_key_gate_issue(fields)
                 or self._automation_stop_event.is_set()):
+            if diagnostics is not None:
+                diagnostics.update(code='CANCELLED' if self._automation_stop_event.is_set() else
+                                   'UNCONFIRMED_PARAMETERS')
             return None
         package = self._automation_current_package_name()
         ok, uid = get_app_uid(package)
         if not ok:
+            if diagnostics is not None:
+                diagnostics.update(code='DEVICE_UNCONFIRMED')
             return None
         expectation = ReplayExpectation.from_values(fields.get('插屏聚合id',''), fields.get('激励视频聚合id',''), fields.get('最终判断',''))
         if not expectation.required_types:
+            if diagnostics is not None:
+                diagnostics.update(code='NO_AD_IDS')
             return None
         result = check_current_device_replay(get_adb_path(), package,
             self.__dict__.get('_automation_active_appid', ''), uid, expectation,
             not_before=not_before, stop_event=self._automation_stop_event,
-            allow_loaded_anchor=allow_loaded_anchor)
+            allow_loaded_anchor=allow_loaded_anchor, diagnostics=diagnostics, **capture)
         if result is not None and not self._automation_stop_event.is_set():
             self._automation_report_event('current_replay_verified', details=result)
             self._safe_after(0, self._automation_log, result['message'])
@@ -9236,15 +10067,17 @@ class APKToolApp:
                 return False
             if replay.get('code') == 'AGGREGATION_TYPE_CHANGED_DURING_REPLAY':
                 return self._automation_handle_replay_type_change_sync(replay)
+            if self._automation_handle_unconfirmed_launch_sync(replay, submission=submit):
+                return False
             if replay.get('ok') and any((replay.get(k) or {}).get('displayed') for k in ('interstitial','rewarded')):
                 if not self._automation_confirm_cleanup_after_replay_sync():
                     return False
                 fields['_af_key_missing_replay_verified'] = True
-                self._automation_fill_asana_sync(terminal_note='af_key为空，但本轮聚合广告真实展示成功，适配通过')
+                self._automation_fill_asana_sync(terminal_note=missing_af_key_replay_success_note(fields))
                 self._automation_comment_success(replay)
-                self._safe_after(0, self._automation_set_status, '聚合适配成功', '#2e7d32')
+                self._safe_after(0, self._automation_set_status, replay_success_label(replay), '#2e7d32')
                 if self._automation_precheck_item_id:
-                    self._safe_after(0, self._set_precheck_task_status, self._automation_precheck_item_id, '聚合适配成功')
+                    self._safe_after(0, self._set_precheck_task_status, self._automation_precheck_item_id, replay_success_label(replay))
                 return True
             if self._automation_handle_replay_environment(replay):
                 return False
@@ -9275,8 +10108,14 @@ class APKToolApp:
 
     def _automation_execute_post_detection_sync(self) -> bool:
         """Run the common fill/submit/replay tail for validated fields."""
+        multi = APKToolApp._automation_maybe_multiplatform_sync(self)
+        if multi is not None:
+            return multi
         self._automation_ensure_clash_vpn_sync()
         issue = detection_field_issue(self._automation_fields)
+        if issue and issue[0] == 'APP_LAUNCH_NOT_CONFIRMED':
+            self._automation_handle_unconfirmed_launch_sync({'code': issue[0], 'message': issue[1]})
+            return False
         trial = self._automation_try_missing_af_key_replay_sync({'code':issue[0] if issue else ''})
         if trial is not None:
             return trial
@@ -9353,6 +10192,8 @@ class APKToolApp:
             raise
         if replay.get("code") == "AGGREGATION_TYPE_CHANGED_DURING_REPLAY":
             return self._automation_handle_replay_type_change_sync(replay)
+        if self._automation_handle_unconfirmed_launch_sync(replay, submission=submit):
+            return False
         if replay.get("ok"):
             if not self._automation_confirm_cleanup_after_replay_sync():
                 return False
@@ -9396,6 +10237,7 @@ class APKToolApp:
                         first_fields = self._automation_fields or self._automation_prepare_detection_sync()
                         runtime_monitor = PackageRuntimeMonitor(
                             self._automation_current_package_name(),
+                            launch_started_at=self.__dict__.get('_automation_launch_started_at'),
                             auto_recover_anr=True,
                             on_event=lambda text: self._safe_after(
                                 0, self._automation_log, f"ADB | {text}"
@@ -9410,10 +10252,12 @@ class APKToolApp:
                                 0, self._automation_log, text
                             ),
                             runtime_check=runtime_monitor.poll,
-                            runtime_reset=runtime_monitor.reset,
+                            runtime_reset=lambda: runtime_monitor.reset(
+                                launch_started_at=self.__dict__.get('_automation_launch_started_at')),
                             before_restart=self._automation_reset_detection_log_window,
                             final_extract_fields=lambda: self._automation_extract_logcat_fields(final_only=True),
                             final_supplement_fields=lambda: self._automation_extract_logcat_fields(force_supplements=True),
+                            initial_phase_budget=self.__dict__.pop('_automation_initial_detection_budget', None) or ElapsedBudget(90),
                         )
                         detection = reconcile_detection_result(detection)
                     detection = self._automation_enrich_launch_failure_sync(detection)
@@ -9430,7 +10274,14 @@ class APKToolApp:
                             "已丢弃上一应用延迟返回的聚合参数",
                         )
                         return
+                    detection = APKToolApp._automation_probe_multiplatform_sync(self, detection)
+                    if context_version != self._automation_context_version:
+                        return
                     self._automation_fields = detection.get("fields") or {}
+                    result = APKToolApp._automation_maybe_multiplatform_sync(
+                        self, allow_admob_preferences=detection.get('code') == 'AGGREGATION_RESULT_INCOMPLETE')
+                    if result is not None:
+                        return
                     if self._automation_fields:
                         self._safe_after(
                             0,
@@ -9443,6 +10294,8 @@ class APKToolApp:
                         if trial is not None:
                             return
                         if self._automation_handle_launch_device_failure_sync(detection):
+                            return
+                        if self._automation_handle_unconfirmed_launch_sync(detection):
                             return
                         if detection.get('code') in DETECTION_REVIEW_CODES:
                             self._automation_complete_detection_review_sync(detection)
@@ -9527,8 +10380,9 @@ class APKToolApp:
                 self._automation_finish_report('interrupted', exc.code, str(exc))
             except Exception as exc:
                 if not self._automation_handle_execution_exception(exc):
-                    self._automation_mark_failed(f"自动化执行失败: {exc}")
-                    self._automation_comment_failure("AUTOMATION_FAILED", str(exc))
+                    timeline = getattr(self, '_automation_stage_timeline', None)
+                    message = execution_error_message(exc, getattr(timeline, 'phase', ''))
+                    self._automation_comment_failure(TOOL_ERROR_CODE, message)
             finally:
                 self._automation_cleanup_current_app_sync("自动化适配结束")
                 self._safe_after(0, self._automation_set_running, False)
@@ -9553,7 +10407,7 @@ class APKToolApp:
             "待人工",
             "启动正常",
             "启动待复检",
-            "日志采集异常", "参数补查失败",
+            "日志采集异常", "参数补查失败", "检测报告未完成", "参数提取异常",
             "安装完成",
             "已安装",
         } | THIRD_PARTY_RETRY_STATUSES
@@ -9569,13 +10423,17 @@ class APKToolApp:
             task = self._precheck_tasks.get(item_id)
             if (
                 task is None or getattr(task, "completed", False)
+                or getattr(task, 'workflow_status', '') == PACKAGE_DELISTED_STATUS
                 or self._precheck_task_is_blacklisted(item_id, task)
             ):
                 continue
             values = self.precheck_task_tree.item(item_id, "values")
             status = str(values[3] if len(values) >= 4 else "").strip()
-            if status in eligible_statuses or (
+            if status in eligible_statuses or is_execution_error_status(status) or (
                 status == '有广告' and is_package_installed(task.package_name)
+            ) or (
+                profile.get("is_g99") and status == "全网无包"
+                and has_google_crash_apks(task.package_name)
             ):
                 queue.append((item_id, task))
         return queue
@@ -9603,19 +10461,17 @@ class APKToolApp:
             self._automation_comment_failure("G99_PACKAGE_MISSING", message)
             return False
 
-        force_reinstall = is_g99 and source_status in {
-            "安装失败",
-            "启动失败",
-            "包体闪退",
-            "待人工检查",
-            "待人工",
-        }
+        force_reinstall = is_g99 and (
+            source_status in {"安装失败", "启动失败", "包体闪退", "待人工检查", "待人工"}
+            or (source_status == "全网无包" and has_google_crash_apks(package_name))
+        )
         self._automation_set_batch_stage("检查包体安装状态")
         installed = is_package_installed(package_name)
         if installed and not force_reinstall:
             return True
-        ordinary_auto_install_statuses = {"待处理", "待人工检查", "待人工", "日志采集异常", "参数补查失败"} | THIRD_PARTY_RETRY_STATUSES
-        if not is_g99 and source_status not in ordinary_auto_install_statuses:
+        ordinary_auto_install_statuses = {"待处理", "待人工检查", "待人工", "日志采集异常", "参数补查失败", "检测报告未完成", "参数提取异常"} | THIRD_PARTY_RETRY_STATUSES
+        if (not is_g99 and source_status not in ordinary_auto_install_statuses
+                and not is_execution_error_status(source_status)):
             return True
 
         device_label = "G99" if is_g99 else "待处理任务"
@@ -9623,7 +10479,7 @@ class APKToolApp:
 
         def _progress(message):
             self._safe_after(
-                0, self._automation_log, f"{device_label} {provider} | {message}"
+                0, self._automation_log, f"{device_label} | {message}"
             )
             self._automation_set_batch_stage(f"{device_label}下载/安装：{message}")
 
@@ -9683,10 +10539,9 @@ class APKToolApp:
                 0,
                 self._automation_log,
                 (
-                    f"G99 任务状态为“{source_status}”，正在通过 {provider} "
-                    f"重新下载并覆盖安装 {package_name}"
+                    f"G99 任务状态为“{source_status}”，正在准备覆盖安装 {package_name}"
                     if force_reinstall
-                    else f"{device_label}未安装 {package_name}，正在通过 {provider} 自动下载安装"
+                    else f"{device_label}未安装 {package_name}，正在准备安装"
                 ),
             )
             install_result = self._download_third_party_package(
@@ -9742,7 +10597,7 @@ class APKToolApp:
         self._automation_task_notes = str(getattr(task, "notes", "") or "")
         self._select_precheck_item(item_id)
 
-    def _automation_switch_task_sync(self, item_id: str, task):
+    def _automation_switch_task_sync(self, item_id: str, task, *, defer_report=False):
         # A page-level UID listener belongs to the previous package.  Stop it
         # before changing the task context so no A-process output can race with
         # the setup and UID switch for package B.
@@ -9751,20 +10606,28 @@ class APKToolApp:
         self._safe_after(0, self.uid_var.set, "")
         if threading.current_thread() is threading.main_thread():
             self._automation_apply_task_context(item_id, task)
+        else:
+            applied = threading.Event()
+
+            def _apply():
+                try:
+                    self._automation_apply_task_context(item_id, task)
+                finally:
+                    applied.set()
+
+            self._safe_after(0, _apply)
+            if not applied.wait(timeout=10):
+                raise RuntimeError("切换自动化任务超时")
+        if defer_report:
+            self._automation_stop_log_archive()
+            self._automation_report_path = ''
+            self._automation_stage_timeline = None
+            self._process_watch_context = None
+            self._automation_active_task_gid = str(getattr(task, 'gid', '') or '')
+            self._automation_active_package_name = str(getattr(task, 'package_name', '') or '')
+            self._automation_active_appid = str(getattr(task, 'up2_appid', '') or '')
+        else:
             self._automation_begin_report("batch")
-            return
-        applied = threading.Event()
-
-        def _apply():
-            try:
-                self._automation_apply_task_context(item_id, task)
-            finally:
-                applied.set()
-
-        self._safe_after(0, _apply)
-        if not applied.wait(timeout=10):
-            raise RuntimeError("切换自动化任务超时")
-        self._automation_begin_report("batch")
 
     def _automation_run_command_sync(
         self,
@@ -9773,19 +10636,24 @@ class APKToolApp:
         cwd: str | None = None,
         timeout: int = 180,
         respect_control: bool = True,
+        env: dict | None = None,
+        log=None,
     ) -> str:
         if respect_control and not self._automation_wait_if_paused():
             raise RuntimeError("用户已停止自动化")
         from adb_pusher import _bound_device_serial
-        audit = CommandAudit(cmd, serial=_bound_device_serial.get() or '',
+        cmd = bind_command(cmd, _bound_device_serial.get() or selected_serial())
+        audit = CommandAudit(cmd, serial=_bound_device_serial.get() or (env or {}).get('ANDROID_SERIAL', ''),
                              resolver=lambda command: resolve_command_serial(command, subprocess.run))
         cmd = audit.command
         display = self._cmd_display(cmd)
-        self._safe_after(0, self._automation_log, f"$ {display}")
+        log = log or (lambda line: self._safe_after(0, self._automation_log, line))
+        log(f"$ {display}")
         try:
             proc = subprocess.Popen(
                 cmd,
                 cwd=cwd,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -9814,7 +10682,7 @@ class APKToolApp:
                     clean, pending = pending[:16384], pending[16384:]
                 clean = clean.rstrip()
                 output_lines.append(clean)
-                self._safe_after(0, self._automation_log, f"ADB | {clean}")
+                log(f"ADB | {clean}")
         try:
             while proc.poll() is None or selector.get_map():
                 if respect_control and self._automation_stop_event.is_set():
@@ -9917,6 +10785,27 @@ class APKToolApp:
             self._automation_report_event('operation_timing', status=outcome,
                 details={'operation': operation_name, **timer.snapshot()})
 
+    def _automation_art_runtime_fields(self, recorder, uid, lines, fields=None):
+        from detection_review_notes import detector_art_lock_abort, detector_stall_scope
+        package = self.__dict__.get('_automation_active_package_name')
+        if not detector_stall_scope(recorder, package, uid):
+            return None
+        evidence = detector_art_lock_abort(lines, package)
+        if not evidence:
+            return None
+        from adb_pusher import parse_autodetector_fields
+        # Preserve partial parameters from the exact detector process.
+        if (not fields or fields.get('_detector_pid') != evidence['pid']
+                or fields.get('_detector_round_started_at') != evidence['round_started_at']):
+            fields = parse_autodetector_fields(lines)
+        evidence['device_serial'] = recorder.device_serial
+        message = (f"目标进程 PID {evidence['pid']} 触发 ART 锁顺序致命断言"
+                   "（Check failed: !bad_mutexes_held），当前设备运行环境待复检")
+        fields = dict(fields, ok=False, error=message, _runtime_code=ART_RUNTIME_REVIEW_CODE,
+                      _art_runtime_abort=evidence)
+        self._automation_report_event('detector_art_runtime_abort', status='needs_review', details=evidence)
+        return detection_review(fields, ART_RUNTIME_REVIEW_CODE, message)['fields']
+
     def _automation_extract_logcat_fields(
         self,
         seen_lines: set[str] | None = None,
@@ -9947,6 +10836,9 @@ class APKToolApp:
             options['supplement_session'] = session
         if final_only:
             options.update(include_device_supplements=False, attempts=1, timeout_seconds=4)
+        elif force_supplements:
+            # The caller owns the shared final-read deadline and retry policy.
+            options.update(attempts=1, timeout_seconds=4, optional_af_budget_seconds=3)
         serial = None
         if recorder is not None and recorder.uid == str(uid):
             archive = recorder.snapshot()
@@ -9964,9 +10856,15 @@ class APKToolApp:
             scope = (str(self._automation_report_path), serial, recorder.package, str(uid))
             options['supplement_gate'] = lambda fields, lines: cadence.should_read(fields, lines, scope=scope)
         with bound_adb_serial(serial) if serial else nullcontext():
-            # Final supplementary reads have their own small bounded allowance.
-            with operation_budget(10) if force_supplements else nullcontext():
+            if serial and (review := APKToolApp._automation_art_runtime_fields(self, recorder, uid, extra)):
+                return review
+            # Reuse the outer final-read timer; standalone reads use the same
+            # 12-second allowance instead of silently shortening it to ten.
+            with operation_budget(12, reuse_parent=True) if force_supplements else nullcontext():
                 fields = extract_logcat_fields(uid=uid or None, on_line=_line, captured_lines=extra, **options)
+            if serial and (review := APKToolApp._automation_art_runtime_fields(
+                    self, recorder, uid, recorder.detection_lines(), fields)):
+                return review
         if fields.get('_supplement_cadence_deferred'):
             self._automation_report_event('device_supplements_deferred',
                 details={'reason': 'incomplete_round_poll', 'interval_seconds': 30})
@@ -10217,14 +11115,23 @@ class APKToolApp:
         so the round would otherwise end as an unexplained timeout. Reopening is
         bounded and never taps a foreign UI.
         """
+        def run_on_device(command, **kwargs):
+            return subprocess.run([*_adb_prefix(command[0]), *command[1:]], **kwargs)
+
         check = probe_foreground_state(
-            get_adb_path(), package,
+            get_adb_path(), package, runner=run_on_device,
             stop_event=getattr(self, '_automation_stop_event', None))
+        samples = (check.get('samples') or [])[-2:]
+        activity = ''
+        if check.get('confirmed') and len(samples) == 2:
+            first, second = (sample.get('activity') for sample in samples)
+            if first and first == second:
+                activity = first
         self._automation_report_event('replay_foreground_check', details={
             'status': check.get('status'), 'confirmed': bool(check.get('confirmed')),
-            'occupier': foreground_occupier(check)})
+            'occupier': foreground_occupier(check), 'activity': activity})
         if not needs_foreground_recovery(check):
-            return {}
+            return {'activity': activity} if activity else {}
         recovered = self._automation_restore_foreground_sync(package, check)
         if recovered.get('confirmed'):
             return {'recovered': True,
@@ -10249,7 +11156,7 @@ class APKToolApp:
             try:
                 # Reopen only: never force-stop, clear data or tap a foreign UI.
                 self._automation_run_command_with_retry_sync(
-                    build_open_app_cmd(package), timeout=8, attempts=1,
+                    build_open_app_cmd(package), timeout=operation_timeout(8), attempts=1,
                     operation_name='前台恢复-返回目标应用')
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 if self._automation_stop_event.is_set():
@@ -10280,11 +11187,12 @@ class APKToolApp:
                 check = dict(current, permission_recovery=recovery)
             result = apply_foreground_review({'fields': fields}, check)
             result = self._automation_enrich_launch_failure_sync(result)
-            return dict(result['fields'], ok=False, error=result['message'])
+            return dict(result['fields'], ok=False, error=result['message'], _runtime_code=result['code'])
         return None
 
     def _automation_prepare_detection_sync(self) -> dict:
         """Run the independent ADB preparation pipeline for the current task."""
+        self.__dict__.pop('_automation_initial_detection_budget', None)
         self._automation_stop_active_logcat("切换包体前")
         # Do not let a previous task's UID be used as a fallback while B is
         # being prepared.  The UID is populated again only after B is installed
@@ -10405,6 +11313,7 @@ class APKToolApp:
             return self._automation_failed_launch_fields_sync(exc)
         runtime_monitor = PackageRuntimeMonitor(
             package_name,
+            launch_started_at=self.__dict__.get('_automation_launch_started_at'),
             auto_recover_anr=True,
             on_event=lambda text: self._safe_after(
                 0, self._automation_log, f"ADB | {text}"
@@ -10423,7 +11332,7 @@ class APKToolApp:
             f"ADB | 启动后应用位数: {runtime_bitness}",
         )
 
-        self._automation_set_batch_stage("ADB 6/6：监听检测日志（最多 90 秒）")
+        self._automation_set_batch_stage("ADB 6/6：监听检测日志（首轮预算 90 秒）")
         self._safe_after(
             0,
             self._automation_log,
@@ -10436,14 +11345,19 @@ class APKToolApp:
         latest_fields: dict = {}
         last_good_fields: dict = {}
         last_logcat_error = ""
-        initial_started = time.monotonic()
-        initial_hard_deadline = initial_started + 90
         timeline = getattr(self, '_automation_stage_timeline', None)
-        initial_budget = ElapsedBudget(90, paused=timeline.paused_seconds if timeline else lambda: 0)
+        budget_options = {'clock': time.monotonic, 'paused': timeline.paused_seconds if timeline else lambda: 0}
+        initial_budget = ElapsedBudget(90, **budget_options)
+        self._automation_initial_detection_budget = initial_budget
         minimum_wait_seconds = 60
-        quiet_window_seconds = 25
+        static_wait_seconds = 60
         last_log_signature = ""
-        last_log_change = initial_started
+        last_log_change = 0
+        last_detector_marker = None
+        last_detector_advance = None
+        last_detector_step = None
+        last_detector_step_at = None
+        extended_for_progress = False
         next_status_second = 90
         last_dialog_check = -3.0
         notification_dialog_dismissed = False
@@ -10451,23 +11365,28 @@ class APKToolApp:
         ui_inspection_failed = False
         launch_recovery_attempted = False
         early_foreground = EarlyForegroundGuard()
-        while time.monotonic() < initial_hard_deadline and initial_budget.remaining > 0:
+        from detection_review_notes import detector_stall_scope, detector_stall_signature
+        stalls = self.__dict__.get('_automation_detector_stalls') if self.__dict__.get('_automation_batch_active') else None
+        recorder = self.__dict__.get('_automation_raw_log_archive')
+        stall_scope = detector_stall_scope(recorder, package_name, uid) if stalls else None
+        previous_stall = stalls.pop(stall_scope, None) if stall_scope else None
+        if previous_stall and time.monotonic() - previous_stall[2] > 3600:
+            previous_stall = None
+        while initial_budget.remaining > 0:
             if self._automation_stop_event.is_set():
                 raise RuntimeError("用户已停止自动化")
-            paused_before = timeline.paused_seconds() if timeline else 0
             if not self._automation_wait_if_paused():
                 raise RuntimeError("用户已停止自动化")
-            paused_delta = max(0, timeline.paused_seconds() - paused_before) if timeline else 0
-            initial_started += paused_delta
-            initial_hard_deadline += paused_delta
-            last_log_change += paused_delta
-            elapsed = time.monotonic() - initial_started
+            elapsed = initial_budget.elapsed
             if (
-                not notification_dialog_dismissed
+                not extended_for_progress
+                and not notification_dialog_dismissed
+                and initial_budget.remaining > 18
                 and elapsed - last_dialog_check >= 3.0
             ):
                 last_dialog_check = elapsed
-                dialog_result = dismiss_safe_interrupting_dialog()
+                with operation_budget(initial_budget.remaining - 12):
+                    dialog_result = dismiss_safe_interrupting_dialog()
                 if dialog_result.get("dismissed"):
                     onboarding_actions += 1
                     # Notification/privacy can precede the real login gate.
@@ -10496,10 +11415,25 @@ class APKToolApp:
                     self._automation_set_batch_stage(
                         "首启弹窗检查不可用，继续监听检测日志"
                     )
-            snapshot = self._automation_extract_logcat_fields(seen_lines, uid=uid)
+            log_only = extended_for_progress or initial_budget.remaining <= 12
+            with operation_budget(min(4, initial_budget.remaining) if log_only else initial_budget.remaining - 12):
+                snapshot = self._automation_extract_logcat_fields(seen_lines, uid=uid, final_only=log_only)
+            if snapshot.get('_supplement_timeout_stage') and not snapshot.get('_runtime_code'):
+                snapshot = dict(snapshot, ok=True)
             launch_history.observe(snapshot, 'initial_launch_detection')
             snapshot = dict(snapshot, _launch_detection_history=deepcopy(launch_history.snapshots))
-            runtime = runtime_monitor.poll()
+            if snapshot.get('_detection_environment_code') == ART_RUNTIME_REVIEW_CODE:
+                return snapshot
+            runtime = {'ok': True}
+            if not log_only or initial_budget.remaining > 4:
+                runtime_limit = max(0, initial_budget.remaining - 4)
+                if extended_for_progress:
+                    runtime_limit = min(runtime_limit, 4)
+                with operation_budget(runtime_limit) as runtime_budget:
+                    runtime = runtime_monitor.poll()
+                if ((extended_for_progress or initial_budget.remaining <= 4) and runtime_budget.remaining <= 0
+                        and runtime.get('code') in {'APP_LAUNCH_NOT_CONFIRMED', 'APP_EXITED_DURING_AUTOMATION'}):
+                    runtime = {'ok': True}
             if not runtime.get("ok", True):
                 # First-run permission/licence screens can briefly take over
                 # before the app process becomes observable.  If there is no
@@ -10532,15 +11466,19 @@ class APKToolApp:
                         failed['_launch_detection_history'] = deepcopy(launch_history.snapshots)
                         return failed
                     launch_history.attempt += 1
-                    runtime_monitor.reset()
+                    runtime_monitor.reset(launch_started_at=self.__dict__.get('_automation_launch_started_at'))
                     seen_lines.clear()
                     latest_fields = {}
                     last_good_fields = {}
                     last_log_signature = ""
-                    initial_started = time.monotonic()
-                    initial_hard_deadline = initial_started + 90
-                    initial_budget = ElapsedBudget(90, paused=timeline.paused_seconds if timeline else lambda: 0)
-                    last_log_change = initial_started
+                    initial_budget = ElapsedBudget(90, **budget_options)
+                    self._automation_initial_detection_budget = initial_budget
+                    last_log_change = 0
+                    last_detector_marker = None
+                    last_detector_advance = None
+                    last_detector_step = None
+                    last_detector_step_at = None
+                    extended_for_progress = False
                     next_status_second = 90
                     early_foreground = EarlyForegroundGuard()
                     continue
@@ -10575,9 +11513,11 @@ class APKToolApp:
             sdk_issue = detection_field_issue(snapshot) if snapshot.get('ok', True) else None
             if sdk_issue and sdk_issue[0] == 'DETECTION_SDK_ENVIRONMENT_REVIEW':
                 return snapshot
-            if initial_budget.elapsed > 95 and not has_finished_detection_snapshot(snapshot):
+            if initial_budget.elapsed > initial_budget.limit + 5 and not has_finished_detection_snapshot(snapshot):
+                incomplete = sdk_issue and sdk_issue[0] == 'DETECTION_REPORT_INCOMPLETE'
                 review = detection_review(snapshot if snapshot.get('ok', True) else last_good_fields,
-                    'DETECTION_STAGE_TIMEOUT', '首次检测实际耗时超过预算，保留已识别参数，待复检',
+                    sdk_issue[0] if incomplete else 'DETECTION_STAGE_TIMEOUT',
+                    sdk_issue[1] if incomplete else '首次检测实际耗时超过预算，保留已识别参数，待复检',
                     timing=initial_budget.snapshot())
                 return dict(review['fields'], ok=False, error=review['message'], _runtime_code=review['code'])
             if not snapshot.get("ok", True):
@@ -10590,16 +11530,17 @@ class APKToolApp:
                             self._automation_log,
                             f"ADB | {error}，设备状态={snapshot.get('_adb_state', 'unknown')}，继续等待",
                         )
-                    time.sleep(
-                        min(2, max(0.1, initial_hard_deadline - time.monotonic()))
-                    )
                     latest_fields = snapshot
+                    if initial_budget.remaining <= 4:
+                        break
+                    time.sleep(min(2, initial_budget.remaining - 4))
                     continue
                 return snapshot
             latest_fields = snapshot
             last_good_fields = snapshot
             issue = detection_field_issue(latest_fields)
-            if issue is None or (
+            if (issue is None or (snapshot.get('_autodetector_report_complete')
+                    and snapshot.get('_device_supplements_deferred'))) or (
                 issue is not None
                 and (
                     issue[0] == "UNSUPPORTED_AGGREGATION"
@@ -10610,27 +11551,68 @@ class APKToolApp:
                 )
             ):
                 return latest_fields
-            now = time.monotonic()
-            foreground_review = self._automation_check_early_foreground_sync(
-                package_name, latest_fields, early_foreground, now - initial_started)
-            if foreground_review is not None:
-                return foreground_review
-            now = time.monotonic()
-            signature = str(latest_fields.get("完整日志") or "")
-            if signature and signature != last_log_signature:
+            if not extended_for_progress and initial_budget.remaining > 18:
+                with operation_budget(initial_budget.remaining - 12):
+                    foreground_review = self._automation_check_early_foreground_sync(
+                        package_name, latest_fields, early_foreground, initial_budget.elapsed)
+                if foreground_review is not None:
+                    return foreground_review
+            elapsed = initial_budget.elapsed
+            detector = latest_fields.get('_detector_progress') or {}
+            marker = (detector.get('pid'), detector.get('at'))
+            current_process_progress = all(marker) and marker[0] == latest_fields.get('_detector_pid')
+            if current_process_progress and marker != last_detector_marker:
+                last_detector_marker = marker
+                last_detector_advance = elapsed
+                step = {key: detector[key] for key in (
+                    'pid', 'phase', 'static_step', 'static_step_state', 'pending') if key in detector}
+                if step != last_detector_step:
+                    transition = dict(detector)
+                    if last_detector_step and last_detector_step['pid'] == marker[0]:
+                        transition['previous_step'] = last_detector_step
+                        transition['previous_step_observed_seconds'] = round(elapsed - last_detector_step_at, 3)
+                    self._automation_report_event('detector_progress', details=transition)
+                    last_detector_step = step
+                    last_detector_step_at = elapsed
+            scanning_apk = (current_process_progress and detector.get('phase') == 'static_analysis'
+                            and detector.get('static_step')
+                            and latest_fields.get('_autodetector_report_complete') is False)
+            quiet_window_seconds = static_wait_seconds if scanning_apk else 25
+            # A long static scan can be quiet between milestones.
+            progress_window_seconds = static_wait_seconds if scanning_apk else 10
+            if (not extended_for_progress and initial_budget.remaining <= 8
+                    and latest_fields.get('_autodetector_report_complete') is False
+                    and (scanning_apk or detector.get('phase') in {'runtime_detection', 'report_output'})
+                    and current_process_progress and last_detector_advance is not None
+                    and elapsed - last_detector_advance <= progress_window_seconds):
+                extra_seconds = static_wait_seconds if scanning_apk else 20
+                initial_budget.limit += extra_seconds
+                extended_for_progress = True
+                next_status_second = int(initial_budget.remaining)
+                self._automation_report_event('detector_progress_extension', details={
+                    'phase': detector['phase'], 'pending': detector.get('pending'),
+                    'static_step': detector.get('static_step'), 'pid': marker[0],
+                    'extra_seconds': extra_seconds, **initial_budget.snapshot()})
+                self._safe_after(0, self._automation_log, f'已观察到本轮检测进度，延长日志观察最多 {extra_seconds} 秒')
+            signature = (latest_fields.get('完整日志') or '',
+                         (latest_fields.get('_detector_progress') or {}).get('at', ''))
+            if any(signature) and signature != last_log_signature:
                 last_log_signature = signature
-                last_log_change = now
-            elapsed = now - initial_started
-            # Do not stop at the old 45-second boundary.  A normal detector can
-            # emit its final verdict just after 45 seconds.  Allow at least 60
-            # seconds, then stop only after a 25-second quiet period, with a
-            # hard cap of 90 seconds.
+                last_log_change = elapsed
+            # Give the detector at least 60 seconds before treating silence as a stall.
             if (
                 elapsed >= minimum_wait_seconds
-                and now - last_log_change >= quiet_window_seconds
+                and elapsed - last_log_change >= quiet_window_seconds
             ):
+                current_progress = last_good_fields.get('_detector_progress') or {}
+                if (previous_stall and detector_stall_signature(last_good_fields) == previous_stall[0]
+                        and current_progress.get('pid') != previous_stall[1]
+                        and detector_stall_scope(recorder, package_name, uid) == stall_scope):
+                    last_good_fields = dict(last_good_fields, _detector_short_settle=True)
+                    self._automation_report_event('detector_stall_repeated', details={
+                        **current_progress, 'quiet_seconds': round(elapsed - last_log_change, 3)})
                 break
-            remaining = max(0, int(initial_hard_deadline - now))
+            remaining = int(initial_budget.remaining)
             if remaining <= next_status_second:
                 self._automation_set_batch_stage(
                     f"ADB 6/6：监听检测日志（剩余约 {remaining} 秒）"
@@ -10641,10 +11623,12 @@ class APKToolApp:
                     f"ADB | 等待检测日志，剩余约 {remaining} 秒",
                 )
                 next_status_second -= 10
-            time.sleep(min(5, max(0.1, initial_hard_deadline - time.monotonic())))
-        return last_good_fields or latest_fields or self._automation_extract_logcat_fields(
-            seen_lines, uid=uid
-        )
+            if initial_budget.remaining <= 4:
+                break
+            time.sleep(min(5, initial_budget.remaining - 4))
+        return last_good_fields or latest_fields or dict(detection_review({}, 'DETECTION_STAGE_TIMEOUT',
+            '首次检测时间预算已用尽，待复检', timing=initial_budget.snapshot())['fields'],
+            ok=False, error='首次检测时间预算已用尽，待复检', _runtime_code='DETECTION_STAGE_TIMEOUT')
 
     def _sync_adb_tab_from_automation(
         self, package_name: str, appid: str, task_uuid: str
@@ -10662,6 +11646,299 @@ class APKToolApp:
             self.task_uuid_var.set(AUTOMATION_AGGREGATION_TASK_UUID)
         self.status_label.config(text="ADB 指令页已同步当前聚合检测配置")
 
+    def _automation_probe_multiplatform_sync(self, detection):
+        """Only expand mixed MAX/TopOn evidence from the current owned APK."""
+        fields = detection.get('fields') or {}
+        if (fields.get('_multi_mediation_parameters') or not fields.get('_autodetector_report_complete')
+                or not fields.get('ok', True) or any(fields.get(k) for k in (
+                    '_runtime_code', '_foreground_review_required', '_detection_environment_review',
+                    '_network_blocking_dialog', '_aggregation_evidence_conflict'))):
+            return detection
+        verdict = normalize_optional_parameter(fields.get('最终判断'))
+        if has_aggregation_type(fields) and not re.match(r'^(?:MAX|TopOn|AnyThink)聚合', verdict, re.I):
+            return detection
+        from automation_adaptation import get_applovin_sdk_key
+        report_log = fields.get('完整日志') or ''
+        top_on = (fields.get('_topon_sdk_candidate') or fields.get('_topon_config_candidate')
+                  or re.match(r'^(?:TopOn|AnyThink)聚合', verdict, re.I)
+                  or re.search(r'检测到的SDK:\s*\[[^\]\n]*\b(?:TopOn|ThinkUp|AnyThink)\b',
+                               report_log, re.I))
+        max_hint = (get_applovin_sdk_key(fields) or re.match(r'^MAX聚合', verdict, re.I)
+                    or re.search(r'检测到的SDK:\s*\[[^\]\n]*\b(?:AppLovin|MAX)\b', report_log, re.I))
+        if not top_on or not max_hint:
+            return detection
+        archive = self.__dict__.get('_automation_raw_log_archive')
+        package = self._automation_current_package_name()
+        if (not isinstance(archive, RawLogArchive) or archive.package != package or not archive.device_serial
+                or archive.uid != str(self.__dict__.get('_cached_uid') or '')
+                or fields.get('_detector_package') not in {None, '', package}):
+            return detection
+        status = archive.snapshot()
+        if status.get('status') != 'recording' or status.get('had_interruptions') or status.get('gaps'):
+            return detection
+        from multi_mediation import detect_installed_platforms, PLATFORMS
+        from zipfile import BadZipFile
+        session = self.__dict__.get('_automation_apk_read_session')
+        if session is None:
+            session = self._automation_apk_read_session = ApkReadSession()
+        try:
+            params, identity = detect_installed_platforms(get_adb_path(), archive.device_serial, archive.uid, package,
+                manifest_reader=dump_apk_android_manifest, session=session, runner=subprocess.run)
+        except (OSError, ValueError, subprocess.SubprocessError, BadZipFile) as exc:
+            self._automation_report_event('platform_candidates', status='skipped',
+                                          details={'reason': type(exc).__name__})
+            return detection
+        if set(params) != set(PLATFORMS):
+            return detection
+        self._automation_report_event('platform_candidates', status='success',
+            details={'platforms': list(PLATFORMS),
+                     'typed_unit_counts': {key: len(value) for key, value in params.items()}})
+        return dict(detection, fields=dict(fields, _multi_mediation_parameters=params,
+            _multi_mediation_scope={'package': package, 'uid': archive.uid, 'serial': archive.device_serial,
+                                    'apk_identity': identity}))
+
+    def _automation_maybe_multiplatform_sync(self, *, allow_admob_preferences=False):
+        """Run guarded configuration trials for the current package."""
+        from multi_mediation import admob_preferences_trial, read_installation_identity, trial_candidates
+        from multi_platform_workflow import PlatformTrialBackend, run_platform_trials
+
+        fields = self.__dict__.get('_automation_fields') or {}
+        known = fields.get('_multi_mediation_parameters') or {}
+        if not known and not allow_admob_preferences and fields.get('_admob_prefs_pending_validation'):
+            return None
+        setting = self.__dict__.get('cp_adapt_api_url_var')
+        if (setting is None or not setting.get().strip()
+                or not private_feature_enabled('backend_submission')):
+            return None
+        package = self._automation_current_package_name()
+        if not package:
+            return None
+        try:
+            backend = PlatformTrialBackend(package, api_url=setting.get().strip(),
+                x_token=self.cp_adapt_x_token_var.get().strip(), token=self.cp_adapt_token_var.get().strip(),
+                user_name=self.cp_adapt_assign_var.get().strip() or 'rain')
+        except ValueError:
+            return None
+        candidates = trial_candidates(fields, package) if known else []
+        scope = fields.get('_multi_mediation_scope') or {}
+        if not known and fields.get('_admob_prefs_pending_validation'):
+            known, admob_candidates = admob_preferences_trial(fields, package)
+            scope = {}
+            archive = self.__dict__.get('_automation_raw_log_archive')
+            if admob_candidates and isinstance(archive, RawLogArchive) and archive.package == package:
+                snapshot = archive.snapshot()
+                if (snapshot.get('status') == 'recording' and not snapshot.get('had_interruptions')
+                        and not snapshot.get('gaps') and archive.uid == str(self.__dict__.get('_cached_uid') or '')):
+                    try:
+                        identity, _ = read_installation_identity(
+                            get_adb_path(), archive.device_serial, archive.uid, package,
+                            runner=subprocess.run, deadline=time.monotonic() + 5)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+                    else:
+                        candidates = admob_candidates
+                        scope = {'package': package, 'serial': archive.device_serial,
+                                 'uid': archive.uid, 'apk_identity': list(identity)}
+        if not candidates and not backend.path.exists():
+            return None
+        context_version = self._automation_context_version
+        task_gid = self._automation_current_task_gid()
+
+        def same_context():
+            return (self._automation_context_version == context_version
+                    and self._automation_current_package_name() == package
+                    and self._automation_current_task_gid() == task_gid)
+
+        if not (scope.get('package') == package and re.fullmatch(r'[A-Za-z0-9_.:-]+', scope.get('serial', ''))
+                and str(scope.get('uid', '')).isdigit()):
+            candidates = []
+        round_numbers = {row[0]: index for index, row in enumerate(candidates, 1)}
+
+        timeline = self.__dict__.get('_automation_stage_timeline')
+        timeout = {}
+        with rotation_budget(paused=timeline.paused_seconds if timeline else lambda: 0) as budget:
+            def admit(platform, pos):
+                if not same_context():
+                    raise ValueError('适配任务已切换')
+                if not self._automation_wait_if_paused():
+                    return False
+                self._automation_ensure_clash_vpn_sync()
+                current, _ = read_installation_identity(get_adb_path(), scope['serial'], scope['uid'], package,
+                    runner=subprocess.run, deadline=time.monotonic() + 5)
+                if list(current) != scope.get('apk_identity'):
+                    raise ValueError('目标设备、UID 或包体版本已变化')
+                requested = validate_replay_timeout(self.automation_replay_timeout_var.get())
+                # Reserve time for a fair fallback when both sets are eligible.
+                limit = 180 if pos == 0 and len(candidates) > 1 else requested
+                timeout[platform] = min(requested, limit, int(budget.remaining))
+                return timeout[platform] >= min(requested, int(minimum_start_budget()))
+
+            def replay(platform, candidate):
+                if not same_context():
+                    raise ValueError('适配任务已切换')
+                self._automation_fields = candidate
+                self._automation_replay_id_candidates = {}
+                with bound_adb_serial(scope['serial']):
+                    result = accept_single_format_replay(
+                        self._automation_replay_sync(timeout_seconds=timeout[platform]))
+                self._automation_report_event('replay_attempt', status='success' if result.get('ok') else 'failed',
+                    details={**replay_snapshot(result, round_number=round_numbers[platform]),
+                             'platform': platform})
+                return result
+
+            def cleanup():
+                with bound_adb_serial(scope['serial']):
+                    return same_context() and self._automation_confirm_cleanup_after_replay_sync()
+
+            def report(stage, platform, result):
+                status = 'success' if result.get('ok') else 'failed'
+                details = {'platform': platform, 'code': result.get('code', ''),
+                           'displayed_formats': [kind for kind in ('interstitial', 'rewarded')
+                                                 if (result.get(kind) or {}).get('displayed')]}
+                self._automation_report_event(stage, status=status, details=details)
+                if stage == 'platform_trial_submit':
+                    self._automation_report_event('backend_submitted', status=status,
+                        details={**details, 'snapshot_path': str(result.get('snapshot_path') or '')})
+                    if result.get('ok'):
+                        self._automation_report_event('backend_verified', status='success', details=details)
+
+            self._automation_save_checkpoint('fields_detected')
+            result = run_platform_trials(backend, known, candidates, stop_event=self._automation_stop_event,
+                                         replay=replay, admit=admit, cleanup=cleanup, report=report)
+        if not same_context():
+            return False
+        if result.get('ok') and result.get('winning_fields'):
+            self._automation_fields = dict(result.pop('winning_fields'))
+            if self._automation_fields.pop('_admob_prefs_trial', False):
+                self._automation_fields['最终判断'] = 'AdMob聚合（回放验证）'
+            if result.get('missing_af_key_replay_verified'):
+                self._automation_fields['_af_key_missing_replay_verified'] = True
+            self._automation_fill_asana_sync()
+            self._automation_comment_success(result)
+            self._safe_after(0, self._automation_render_fields, self._automation_fields, context_version)
+            self._safe_after(0, self._automation_set_status, replay_success_label(result), '#2e7d32')
+            if self._automation_precheck_item_id:
+                self._safe_after(0, self._set_precheck_task_status, self._automation_precheck_item_id, replay_success_label(result))
+            return True
+        self._automation_fields = fields
+        code = result.get('code') or 'REPLAY_UNVERIFIED'
+        message = result.get('message') or '聚合试播未确认展示'
+        if is_backend_package_missing(code, message):
+            self._automation_comment_failure(code, message)
+        elif result.get('review') or not self._automation_stop_event.is_set():
+            self._automation_comment_review(code, message + '\n包名：' + package,
+                automation_failure_status(code, message) if result.get('review') else '回放待复检')
+        return False
+
+    def _automation_recover_max_debugger_sync(self, detection):
+        code = detection.get('code')
+        fields = detection.get('fields') or {}
+        partial_max_check = detection.get('ok')
+        ad_unit_fields = (
+            ('aggr_chaping_id', '插屏聚合id', 'interstitial_ids'),
+            ('aggr_jilishipin_id', '激励视频聚合id', 'rewarded_ids'),
+        )
+        missing_fields = [item for item in ad_unit_fields if not split_ad_unit_ids(fields.get(item[1]))]
+        if not partial_max_check and (code not in {
+                'AD_IDS_EMPTY', 'AGGREGATION_RESULT_INCOMPLETE', 'DETECTION_REPORT_INCOMPLETE'}
+                or (not fields.get('ok', True) and code != 'DETECTION_REPORT_INCOMPLETE')
+                or has_any_ad_unit_id(fields)):
+            return detection
+        if ((fields.get('_detection_environment_review')
+             and fields.get('_detection_environment_code') != 'DETECTION_REPORT_INCOMPLETE')
+                or any(fields.get(flag) for flag in ('_foreground_review_required', '_aggregation_evidence_conflict',
+                                                     '_network_blocking_dialog'))):
+            return detection
+        verdict = normalize_optional_parameter(fields.get('最终判断'))
+        is_max = bool(re.match(r'^MAX聚合', verdict, re.I))
+        max_confirmed = is_max and not any(word in verdict for word in ('推断', '候选', '疑似', '待确认', '待验证'))
+        if partial_max_check and (not max_confirmed or len(missing_fields) != 1):
+            return detection
+        if ((has_aggregation_type(fields) and not is_max) or fields.get('_max_non_max_evidence')
+                or fields.get('_admob_provider_hint') or fields.get('_topon_init_call_detected')):
+            return detection
+        from max_preferences import _existing_applovin_key
+        if not max_confirmed and not _existing_applovin_key(fields):
+            return detection
+        package = self._automation_current_package_name()
+        recorder = self.__dict__.get('_automation_raw_log_archive')
+        serial = getattr(recorder, 'device_serial', '')
+        if (not serial or recorder.package != package
+                or recorder.uid != str(self.__dict__.get('_cached_uid') or '')
+                or fields.get('_detector_package') not in {None, package}):
+            self._automation_report_event('max_debugger_share', status='skipped',
+                                          details={'code': 'MAX_DEBUGGER_DEVICE_SCOPE_UNVERIFIED'})
+            return detection
+        if self._automation_stop_event.is_set():
+            return detection
+        context_version = self.__dict__.get('_automation_context_version')
+        backend_ad_unit = ''
+        if partial_max_check:
+            backend_field, detected_field, capture_field = missing_fields[0]
+            api_url = self.cp_adapt_api_url_var.get().strip()
+            x_token = self.cp_adapt_x_token_var.get().strip()
+            token = self.cp_adapt_token_var.get().strip()
+            if not all((api_url, x_token, token)):
+                return detection
+            try:
+                record = read_backend_package_for_adaptation(
+                    package, api_url=api_url, x_token=x_token, token=token, timeout_seconds=8,
+                )
+            except (RequestException, ValueError):
+                self._automation_report_event('max_debugger_share', status='skipped',
+                                              details={'code': 'MAX_DEBUGGER_BACKEND_LOOKUP_FAILED'})
+                return detection
+            if (not record or normalize_optional_parameter(record.get('aggr_platform')).lower() != 'max'
+                    or normalize_optional_parameter(record.get('block_ps'))
+                    or context_version != self.__dict__.get('_automation_context_version')
+                    or self._automation_stop_event.is_set()):
+                return detection
+            backend_ad_unit = normalize_optional_parameter(record.get(backend_field))
+            if not backend_ad_unit:
+                return detection
+        try:
+            with bound_adb_serial(serial), operation_budget(30, reuse_parent=True):
+                captured = capture_max_debugger_ad_units(
+                    expected_package=package, timeout_seconds=30, stop_event=self._automation_stop_event,
+                    on_progress=lambda text: self._safe_after(0, self._automation_log, f'MAX Debugger | {text}'))
+        except (OSError, subprocess.SubprocessError) as exc:
+            captured = {'ok': False, 'code': 'MAX_DEBUGGER_DEVICE_READ_FAILED', 'error_type': type(exc).__name__}
+        rewarded = captured.get('rewarded_ids') or []
+        interstitial = captured.get('interstitial_ids') or []
+        self._automation_report_event('max_debugger_share',
+            status='success' if captured.get('ok') else 'skipped',
+            details={'code': captured.get('code', ''), 'interstitial_count': len(interstitial),
+                     'rewarded_count': len(rewarded)})
+        if (not captured.get('ok') or context_version != self.__dict__.get('_automation_context_version')
+                or self._automation_stop_event.is_set()):
+            return detection
+        if partial_max_check:
+            if backend_ad_unit not in (captured.get(capture_field) or []):
+                self._automation_report_event('max_debugger_backend_ad_unit', status='skipped',
+                                              details={'field': backend_field, 'code': 'MAX_DEBUGGER_NO_MATCH'})
+                return detection
+            recovered = {**fields, detected_field: backend_ad_unit}
+            if detection_field_issue(recovered):
+                return detection
+            recovered['_max_debugger_recovered_backend_ad_units'] = {backend_field: backend_ad_unit}
+            self._automation_report_event('max_debugger_backend_ad_unit', status='success',
+                                          details={'field': backend_field})
+            return dict(detection, fields=recovered, code='MAX_DEBUGGER_FIELDS_RECOVERED',
+                        message=f'MAX Debugger 已核实后台已有的{detected_field}')
+        fields = dict(fields, _max_debugger_share={'interstitial_count': len(interstitial),
+                                                  'rewarded_count': len(rewarded)})
+        if not max_confirmed:
+            fields['MAX Share 插屏候选ID'] = ', '.join(interstitial)
+            fields['MAX Share 激励候选ID'] = ', '.join(rewarded)
+            return dict(detection, fields=fields,
+                        message=detection['message'] + '\n已读取 MAX Share 广告位候选，主要聚合仍需核验。')
+        fields.update(插屏聚合id=', '.join(interstitial), 激励视频聚合id=', '.join(rewarded),
+                      广告ID识别来源='max_debugger_share')
+        issue = detection_field_issue(fields)
+        return (dict(detection, fields=fields, ok=False, code=issue[0], message=issue[1]) if issue
+                else dict(detection, fields=fields, ok=True, code='MAX_DEBUGGER_FIELDS_RECOVERED',
+                          message=captured['message']))
+
     def _automation_process_current_task_sync(self) -> bool:
         context_version = self._automation_context_version
         package_name = self._automation_current_package_name()
@@ -10677,6 +11954,7 @@ class APKToolApp:
 
         runtime_monitor = PackageRuntimeMonitor(
             package_name,
+            launch_started_at=self.__dict__.get('_automation_launch_started_at'),
             auto_recover_anr=True,
             on_event=lambda text: self._safe_after(
                 0, self._automation_log, f"ADB | {text}"
@@ -10689,10 +11967,13 @@ class APKToolApp:
             stop_event=self._automation_stop_event,
             on_progress=_detection_progress,
             runtime_check=runtime_monitor.poll,
-            runtime_reset=runtime_monitor.reset,
+            runtime_reset=lambda: runtime_monitor.reset(
+                launch_started_at=self.__dict__.get('_automation_launch_started_at')),
             before_restart=self._automation_reset_detection_log_window,
             final_extract_fields=lambda: self._automation_extract_logcat_fields(final_only=True),
             final_supplement_fields=lambda: self._automation_extract_logcat_fields(force_supplements=True),
+            detection_display_handoff=lambda fields: APKToolApp._automation_detection_display_sync(self, fields),
+            initial_phase_budget=self.__dict__.pop('_automation_initial_detection_budget', None),
         )
         detection = reconcile_detection_result(detection)
         detection = self._automation_enrich_launch_failure_sync(detection)
@@ -10706,7 +11987,32 @@ class APKToolApp:
                 "已丢弃上一应用延迟返回的聚合参数",
             )
             return False
+        detection = APKToolApp._automation_probe_multiplatform_sync(self, detection)
+        if context_version != self._automation_context_version:
+            return False
+        self._automation_fields = detection.get('fields') or {}
+        multi = APKToolApp._automation_maybe_multiplatform_sync(self)
+        if multi is not None:
+            return multi
+        detection = self._automation_recover_max_debugger_sync(detection)
+        if context_version != self._automation_context_version or self._automation_stop_event.is_set():
+            return False
         self._automation_fields = detection.get("fields") or {}
+        if detection.get('ok'):
+            APKToolApp._automation_detection_display_sync(self, self._automation_fields)
+        incomplete_report = detection.get('code') == 'DETECTION_REPORT_INCOMPLETE'
+        if incomplete_report:
+            detection = self._automation_apply_suspected_white_package_rule_sync(detection)
+            if context_version != self._automation_context_version or self._automation_stop_event.is_set():
+                return False
+            self._automation_fields = detection.get("fields") or {}
+            if self._automation_fields.get('_prewrite_detection_recovered'):
+                detection = APKToolApp._automation_probe_multiplatform_sync(self, detection)
+                if context_version != self._automation_context_version or self._automation_stop_event.is_set():
+                    return False
+                self._automation_fields = detection.get("fields") or {}
+                if detection.get('ok'):
+                    APKToolApp._automation_detection_display_sync(self, self._automation_fields)
         self._automation_report_event(
             "detection_result",
             status="success" if detection.get("ok") else "failed",
@@ -10722,82 +12028,14 @@ class APKToolApp:
                 self._automation_fields,
                 context_version,
             )
-        if not detection.get("ok") and detection.get("code") in {
-            "AD_IDS_EMPTY",
-            "AGGREGATION_RESULT_INCOMPLETE",
-        }:
-            fields_text = json.dumps(
-                self._automation_fields, ensure_ascii=False
-            ).casefold()
-            if "max" in fields_text or "applovin" in fields_text:
-                self._safe_after(
-                    0,
-                    self._automation_log,
-                    "常规日志未取得广告 ID，尝试自动读取 MAX Debugger 分享文本",
-                )
-                captured = capture_max_debugger_ad_units(
-                    timeout_seconds=30,
-                    on_progress=lambda text: self._safe_after(
-                        0, self._automation_log, f"MAX Debugger | {text}"
-                    ),
-                )
-                if captured.get("ok"):
-                    rewarded_ids = captured.get("rewarded_ids") or []
-                    interstitial_ids = captured.get("interstitial_ids") or []
-                    if rewarded_ids:
-                        self._automation_fields["激励视频聚合id"] = ", ".join(
-                            rewarded_ids
-                        )
-                    if interstitial_ids:
-                        self._automation_fields["插屏聚合id"] = ", ".join(
-                            interstitial_ids
-                        )
-                    if not normalize_optional_parameter(
-                        self._automation_fields.get("最终判断")
-                    ):
-                        self._automation_fields["最终判断"] = (
-                            "MAX聚合（MAX Mediation Debugger 确认）"
-                        )
-                    self._automation_fields["识别方式"] = (
-                        "AutoDetector + MAX Mediation Debugger 分享文本"
-                    )
-                    issue = detection_field_issue(self._automation_fields)
-                    detection["fields"] = self._automation_fields
-                    if issue is None:
-                        detection.update(
-                            {
-                                "ok": True,
-                                "code": "MAX_DEBUGGER_FIELDS_RECOVERED",
-                                "message": captured.get("message", "广告 ID 已补齐"),
-                            }
-                        )
-                    else:
-                        detection["code"], detection["message"] = issue
-                    self._safe_after(
-                        0,
-                        self._automation_render_fields,
-                        self._automation_fields,
-                        context_version,
-                    )
-                    self._safe_after(
-                        0,
-                        self._automation_log,
-                        (
-                            "MAX Debugger 已提取："
-                            f"插屏 {len(interstitial_ids)} 个，"
-                            f"激励 {len(rewarded_ids)} 个"
-                        ),
-                    )
-                else:
-                    self._safe_after(
-                        0,
-                        self._automation_log,
-                        f"MAX Debugger 自动提取未完成: {captured.get('message')}",
-                    )
-        detection = self._automation_apply_suspected_white_package_rule_sync(
-            detection
-        )
+        if not incomplete_report:
+            detection = self._automation_apply_suspected_white_package_rule_sync(detection)
         self._automation_fields = detection.get("fields") or self._automation_fields
+        if (detection.get('code') == 'AGGREGATION_RESULT_INCOMPLETE'
+                and self._automation_fields.get('_admob_prefs_pending_validation')):
+            trial = APKToolApp._automation_maybe_multiplatform_sync(self, allow_admob_preferences=True)
+            if trial is not None:
+                return trial
         if self._automation_fields:
             self._safe_after(
                 0,
@@ -10810,6 +12048,8 @@ class APKToolApp:
             if trial is not None:
                 return trial
             if self._automation_handle_launch_device_failure_sync(detection):
+                return False
+            if self._automation_handle_unconfirmed_launch_sync(detection):
                 return False
             if detection.get('code') in DETECTION_REVIEW_CODES:
                 return self._automation_complete_detection_review_sync(detection)
@@ -11004,6 +12244,8 @@ class APKToolApp:
             raise
         if replay.get("code") == "AGGREGATION_TYPE_CHANGED_DURING_REPLAY":
             return self._automation_handle_replay_type_change_sync(replay)
+        if self._automation_handle_unconfirmed_launch_sync(replay, submission=submit):
+            return False
         if replay.get("ok"):
             if not self._automation_confirm_cleanup_after_replay_sync():
                 return False
@@ -11011,13 +12253,14 @@ class APKToolApp:
             self._safe_after(
                 0, self._automation_log, replay.get("message", "聚合广告回放成功")
             )
-            self._safe_after(0, self._automation_set_status, "聚合适配成功", "#2e7d32")
+            label = replay_success_label(replay)
+            self._safe_after(0, self._automation_set_status, label, "#2e7d32")
             if self._automation_precheck_item_id:
                 self._safe_after(
                     0,
                     self._set_precheck_task_status,
                     self._automation_precheck_item_id,
-                    "聚合适配成功",
+                    label,
                 )
             return True
 
@@ -11210,12 +12453,15 @@ class APKToolApp:
             "恢复策略：已识别参数会从回填继续；后台已生效时会重新校验后回放；"
             "ADB 或检测中断会从当前包体前置步骤重跑"
         )
-        self._automation_start_batch_queue(
+        started = self._automation_start_batch_queue(
             queue,
             start_index=start_index,
             resume_stage=str(checkpoint.get("stage") or "queued"),
             checkpoint_indices=ordered_indexes,
         )
+        if started is not False and self._workflow_pause_requested():
+            self._automation_pause_event.clear()
+            self._refresh_workflow_pause_buttons()
 
     def _automation_start_batch_queue(
         self,
@@ -11236,12 +12482,14 @@ class APKToolApp:
             records = (self._automation_checkpoint or {}).get('tasks') or []
             operation.add([(r.get('item_id', ''), SimpleNamespace(**r)) for r in records] or queue)
             if not saved:
+                from pending_batch import restore_recent_parameter_holds
+                restore_recent_parameter_holds(operation, Path(app_data_dir()) / 'batch_operation_history', queue)
                 for record in records:
                     result = str(record.get('result') or '')
                     if result and result != 'pending':
                         operation.record(SimpleNamespace(**record),
                             adaptation_outcome(result == 'success', result, ''), '适配已结束')
-        operation.add(queue)
+        operation.queue(queue)
         self._batch_operation = operation
         if self._automation_checkpoint:
             self._automation_checkpoint['operation_progress'] = operation.state()
@@ -11272,6 +12520,7 @@ class APKToolApp:
             retry_due_at=deferred_retry_due_at, is_package_installed=is_package_installed,
             requeued_error=AutomationTaskRequeued, vpn_error=AutomationVPNUnavailable,
             g99_crash_code=G99_CRASH_RESULT_CODE, g99_crash_note=G99_CRASH_TERMINAL_NOTE,
+            installed_version_code=get_installed_version_code,
         )
 
         def _run():
@@ -11285,36 +12534,78 @@ class APKToolApp:
     def _automation_wait_if_paused(self) -> bool:
         return wait_if_paused(self, sleep=time.sleep)
 
+    def _workflow_pause_requested(self) -> bool:
+        pause = self.__dict__.get('_automation_pause_event')
+        return pause is not None and pause.is_set()
+
+    def _wait_for_precheck_resume(self) -> bool:
+        while self._workflow_pause_requested():
+            if self._precheck_cancel_requested or self.__dict__.get('_closing'):
+                return False
+            time.sleep(0.2)
+        return not (self._precheck_cancel_requested or self.__dict__.get('_closing'))
+
+    def _refresh_workflow_pause_buttons(self):
+        paused = self._workflow_pause_requested()
+        stopping = self._automation_running and self._automation_stop_event.is_set()
+        for name in ('_automation_pause_btn', '_precheck_pause_btn'):
+            button = self.__dict__.get(name)
+            if button is not None:
+                button.configure(text="继续队列" if paused else "暂停队列",
+                                 state=tk.DISABLED if stopping else tk.NORMAL)
+
     def _automation_toggle_pause(self):
-        if not self._automation_running or not self._automation_batch_active:
+        if self._automation_running and self._automation_stop_event.is_set():
             return
-        if self._automation_pause_event.is_set():
+        if self._workflow_pause_requested():
+            if (not self._automation_running and self._automation_stop_event.is_set()
+                    and self.__dict__.get('_automation_stopped_batch')
+                    and resumable_summary(self.__dict__.get('_automation_checkpoint'))):
+                self._automation_resume_checkpoint()
+                return
             self._automation_close_queue_alert(kind='paused')
             self._automation_pause_event.clear()
-            self._automation_pause_btn.configure(text="暂停队列")
-            self._automation_set_status("批量队列继续执行", "#ef6c00")
-            self._automation_set_batch_stage("继续当前任务")
-            self._automation_log("已继续批量自动适配")
+            message = "已继续自动适配和预检"
+            stage = "继续当前任务"
         else:
             self._automation_pause_notice_generation = self.__dict__.get('_automation_pause_notice_generation', 0) + 1
             self._automation_pause_event.set()
-            self._automation_pause_btn.configure(text="继续队列")
-            self._automation_set_status("将在当前安全步骤后暂停", "#ef6c00")
-            self._automation_set_batch_stage("等待当前安全步骤后暂停")
-            self._automation_log("已请求暂停，不会切换到下一包")
+            message = "已请求暂停自动适配和预检，当前步骤将安全收尾"
+            stage = "等待当前安全步骤后暂停"
+        self._refresh_workflow_pause_buttons()
+        self._automation_set_status(message, "#ef6c00")
+        self._automation_set_batch_stage(stage)
+        self._automation_log(message)
+        precheck_status = self.__dict__.get('_precheck_status')
+        if precheck_status is not None:
+            precheck_status.config(text=message, foreground="#ef6c00")
 
     def _automation_stop(self):
         self._automation_close_queue_alert(kind='paused')
+        self._automation_stopped_batch = self._automation_batch_active
+        self._automation_pause_event.set()
         self._automation_stop_event.set()
-        self._automation_pause_event.clear()
+        self._refresh_workflow_pause_buttons()
         self._automation_set_status("正在停止...", "#ef6c00")
         self._automation_set_batch_stage("正在安全停止")
-        self._automation_log("已请求停止，将在当前步骤安全结束后停止")
+        self._automation_log("已请求停止适配，后台预检保持暂停，直到继续队列")
 
     # ── 自动化脚本事件 ────────────────────────────────────────────
 
     def _on_normalize_action_delays(self):
+        if getattr(self, "_action_script_setup_running", False):
+            return
         raw = self.action_script_text.get("1.0", tk.END).strip()
+        result = self._normalize_action_script_editor(raw)
+        if result is None:
+            return
+        _, msg = result
+        self.action_script_status.config(text=msg, foreground="#81c784")
+        self.status_label.config(text=msg)
+        if self.task_uuid_var.get() == "rec_window_test_snow":
+            self._start_action_script_replay_setup(msg)
+
+    def _normalize_action_script_editor(self, raw):
         try:
             following_delay_seconds = float(self.following_action_delay_var.get().strip())
         except ValueError:
@@ -11322,8 +12613,8 @@ class APKToolApp:
             self.action_script_status.config(text=msg, foreground="#ef5350")
             self.status_label.config(text=msg)
             return
-        if following_delay_seconds <= 0:
-            msg = "其余动作 delay 必须大于 0"
+        if not math.isfinite(following_delay_seconds * 1000) or following_delay_seconds <= 0:
+            msg = "其余动作 delay 必须是大于 0 的有限数值"
             self.action_script_status.config(text=msg, foreground="#ef5350")
             self.status_label.config(text=msg)
             return
@@ -11345,25 +12636,85 @@ class APKToolApp:
             self.status_label.config(text=msg)
             return
 
-        self.action_script_text.delete("1.0", tk.END)
-        self.action_script_text.insert("1.0", normalized)
+        if normalized != raw:
+            self.action_script_text.delete("1.0", tk.END)
+            self.action_script_text.insert("1.0", normalized)
         msg = (
             f"已调整 {stats['updated_count']} / {stats['delay_count']} 个 delay "
             f"(首个 >= {stats['first_delay_ms']}ms，其余 >= {stats['min_delay_ms']}ms)"
         )
-        self.action_script_status.config(text=msg, foreground="#81c784")
-        self.status_label.config(text=msg)
+        return normalized, msg
+
+    def _start_action_script_replay_setup(self, normalized_message):
+        def status(text, color="#1976d2"):
+            self.action_script_status.config(text=text, foreground=color)
+            self.status_label.config(text=text)
+
+        if self._precheck_running or self._automation_running or self._has_running_command_proc():
+            status("delay 已调整。请等当前设备任务结束后再执行回放准备", "#ef6c00")
+            return
+        package = self.pkg_entry.get().strip()
+        app_id = self.appid_entry.get().strip()
+        config = self.config_path_var.get().strip()
+        work = self.work_dir_var.get().strip()
+        self._stop_manual_replay_watch()
+        self._stop_manual_replay_archive(package)
+        self._action_script_setup_running = True
+        status("delay 已调整，准备回放配置…")
+
+        def log(line):
+            self._safe_after(0, self._console_line, line)
+
+        def progress(step):
+            log(f"[调整 delay] {step}")
+            self._safe_after(0, status, step)
+
+        def run(cmd, **kwargs):
+            if self._closing:
+                raise RuntimeError("工具已关闭")
+            return self._automation_run_command_sync(cmd, respect_control=False, log=log, **kwargs)
+
+        def finish(error):
+            self._action_script_setup_running = False
+            if error:
+                self._console_line(error, "error")
+                status(error, "#ef5350")
+                return
+            if (self.pkg_entry.get().strip() == package and self.appid_entry.get().strip() == app_id
+                    and self.config_path_var.get().strip() == config
+                    and self.task_uuid_var.get() == "rec_window_test_snow"):
+                self.task_uuid_var.set("test_snow")
+            status(f"{normalized_message}；test_snow 配置已推送并完成 zygote_build", "#81c784")
+
+        def worker():
+            error = ""
+            try:
+                with self._device_execution().try_hold() as acquired:
+                    if not acquired:
+                        raise RuntimeError("delay 已调整，但设备正忙，请稍后再执行回放准备")
+                    with operation_context("gui.action_script_replay_setup", "调整 delay 后准备 test_snow"):
+                        prepare_action_script_replay(package, app_id, config, work, run=run, progress=progress)
+            except RuntimeError as exc:
+                error = str(exc)
+            self._safe_after(0, finish, error)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_copy_action_script(self):
-        text = self.action_script_text.get("1.0", tk.END).strip()
-        if not text:
+        raw = self.action_script_text.get("1.0", tk.END).strip()
+        if not raw:
             self.action_script_status.config(text="没有可复制的脚本", foreground="#ef5350")
             self.status_label.config(text="没有可复制的脚本")
             return
+        result = self._normalize_action_script_editor(raw)
+        if result is None:
+            return
+        normalized, summary = result
         self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.action_script_status.config(text="已复制到剪贴板", foreground="#81c784")
-        self.status_label.config(text="脚本已复制到剪贴板")
+        msg = f"已复制到剪贴板；{summary}"
+        self.root.clipboard_append(normalized)
+        self.action_script_status.config(text=msg, foreground="#81c784")
+        self.status_label.config(text=msg)
 
     def _on_clear_action_script(self):
         self.action_script_text.delete("1.0", tk.END)
@@ -11474,8 +12825,13 @@ class APKToolApp:
         cwd=None,
         timeout: int = 45,
         disable_buttons: bool = True,
+        on_success=None,
+        on_failure=None,
     ):
         """在控制台中显示命令并流式执行"""
+        if getattr(self, "_action_script_setup_running", False):
+            self.status_label.config(text="正在准备 test_snow，请等待当前流程结束")
+            return
         self._console_cmd(self._cmd_display(cmd))
         token = None
         if disable_buttons:
@@ -11507,6 +12863,10 @@ class APKToolApp:
             self._safe_after(0, lambda: self.status_label.config(
                 text="执行成功" if returncode == 0 else f"执行失败 (exit={returncode})"
             ))
+            if returncode == 0 and on_success is not None:
+                self._safe_after(0, on_success)
+            elif returncode != 0 and on_failure is not None:
+                self._safe_after(0, on_failure)
 
         run_stream(cmd, on_line, on_done, cwd=cwd, timeout=timeout, on_proc=on_proc)
 
@@ -11787,6 +13147,7 @@ class APKToolApp:
             return
 
         self.parent_task_gid_var.set(task_gid)
+        self.use_configured_parent_var.set(True)
         # Persist immediately so the next sync uses the new parent even if the
         # user clicks the sync action before the normal debounced save fires.
         self._save_sync_settings()
@@ -11810,6 +13171,7 @@ class APKToolApp:
             "sync_sa_file": self.sa_file_var,
             "sync_proxy_url": self.proxy_url_var,
             "sync_parent_task_gid": self.parent_task_gid_var,
+            "sync_use_configured_parent": self.use_configured_parent_var,
             "sync_cp_adapt_api_url": self.cp_adapt_api_url_var,
             "sync_cp_adapt_x_token": self.cp_adapt_x_token_var,
             "sync_cp_adapt_token": self.cp_adapt_token_var,
@@ -11865,6 +13227,9 @@ class APKToolApp:
             self.status_label.config(text=f"读取配置失败: {e}")
 
     def _on_save_config(self):
+        if getattr(self, "_action_script_setup_running", False):
+            self.status_label.config(text="正在准备 test_snow，请等待当前流程结束")
+            return
         pkg = self.pkg_entry.get().strip()
         appid = self.appid_entry.get().strip()
         if not pkg:
@@ -12217,11 +13582,13 @@ class APKToolApp:
         if not pkg:
             self.status_label.config(text="请输入包名")
             return
+        self._stop_manual_replay_archive(pkg)
         cmd = build_clear_cache_cmd(pkg)
         with operation_context('gui.manual_clear_data', 'ADB按钮：清除应用数据并停止'):
             self._run_command(cmd, timeout=8, disable_buttons=False)
 
     def _on_force_stop(self):
+        self._stop_manual_replay_watch()
         if not check_device():
             self.status_label.config(text="没有已连接的设备")
             return
@@ -12229,6 +13596,7 @@ class APKToolApp:
         if not pkg:
             self.status_label.config(text="请输入包名")
             return
+        self._stop_manual_replay_archive(pkg)
         cmd = build_force_stop_cmd(pkg)
         with operation_context('gui.manual_force_stop', 'ADB按钮：强制停止'):
             self._run_command(cmd, timeout=8, disable_buttons=False)
@@ -12277,8 +13645,127 @@ class APKToolApp:
             self.status_label.config(text="请输入包名")
             return
         cmd = build_open_app_cmd(pkg)
+        appid = self.appid_entry.get().strip()
+        mode = self.task_uuid_var.get()
+        version = self.__dict__.get('_automation_context_version', 0)
+        if mode == 'mediation_test_snow':
+            self._open_app_with_manual_replay_archive(cmd, pkg, appid, version)
+            return
+        self._stop_manual_replay_archive()
         with operation_context('gui.manual_launch', 'ADB按钮：打开应用'):
             self._run_command(cmd, timeout=10, disable_buttons=False)
+
+    def _open_app_with_manual_replay_archive(self, cmd, package, appid, version):
+        if (self.__dict__.get('_automation_running') or self.__dict__.get('_precheck_running')
+                or self.__dict__.get('_action_script_setup_running')
+                or self._has_running_command_proc()
+                or (self.__dict__.get('_manual_replay_archive_run') or {}).get('preparing')):
+            self.status_label.config(text='设备任务正在执行，等待结束后再启动手动回放')
+            return
+        previous = self.__dict__.pop('_manual_replay_archive_run', None)
+        self._stop_manual_replay_watch()
+        run = {'package': package, 'appid': appid, 'preparing': True}
+        self._manual_replay_archive_run = run
+        self.status_label.config(text='正在准备手动回放日志归档…')
+
+        def current():
+            return (not self.__dict__.get('_closing')
+                    and self.__dict__.get('_manual_replay_archive_run') is run)
+
+        def finish(command, error):
+            if not current():
+                return
+            if (self.pkg_entry.get().strip() != package or self.appid_entry.get().strip() != appid
+                    or self.task_uuid_var.get() != 'mediation_test_snow'
+                    or self.__dict__.get('_automation_context_version', 0) != version
+                    or self.__dict__.get('_automation_running') or self.__dict__.get('_precheck_running')
+                    or self.__dict__.get('_action_script_setup_running') or self._has_running_command_proc()):
+                self._stop_manual_replay_archive()
+                return
+            run['preparing'] = False
+            recorder = run.get('recorder')
+            path = str(recorder.path) if recorder else ''
+            if error:
+                self._console_line(f'[手动回放日志] 无法启动归档：{error}', 'error')
+            elif recorder:
+                self._console_line(f"[手动回放日志] 正在归档：{recorder.snapshot()['path']}", 'cmd')
+                self._safe_after(1000, self._check_manual_replay_archive, run)
+            launched_at = time.time()
+
+            def observe():
+                if (current() and self.pkg_entry.get().strip() == package
+                        and self.appid_entry.get().strip() == appid
+                        and self.task_uuid_var.get() == 'mediation_test_snow'
+                        and self.__dict__.get('_automation_context_version', 0) == version):
+                    self._start_manual_replay_watch(package, not_before=launched_at)
+                    if not recorder:
+                        self._stop_manual_replay_archive()
+
+            def failed():
+                if current():
+                    self._stop_manual_replay_archive()
+
+            with operation_context('gui.manual_launch', 'ADB按钮：打开应用', report=path):
+                self._run_command(command, timeout=10, disable_buttons=False,
+                                  on_success=observe, on_failure=failed)
+
+        def prepare():
+            command = cmd
+            error = ''
+            try:
+                if previous:
+                    self._finalize_manual_replay_archive(previous)
+                if not current():
+                    return
+                serial = cmd[2] if cmd[1:2] == ['-s'] else resolve_command_serial(cmd, subprocess.run)
+                if not re.fullmatch(r'[A-Za-z0-9_.:-]+', serial) or serial in {'unknown', 'offline'}:
+                    raise ValueError('无法确认手动回放设备')
+                command = bind_command(cmd, serial)
+                with bound_adb_serial(serial):
+                    ok, uid = get_app_uid(package)
+                if not ok:
+                    raise ValueError(uid)
+                recorder = RawLogArchive.for_manual_replay(
+                    cmd[0], uid, Path(AUTOMATION_REPORT_DIR), package, device_serial=serial)
+                run['recorder'] = recorder
+                run['deadline'] = time.monotonic() + timeout
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                error = str(exc)
+            if current():
+                self._safe_after(0, finish, command, error)
+            else:
+                self._finalize_manual_replay_archive(run)
+
+        try:
+            timeout = validate_replay_timeout(self.automation_replay_timeout_var.get())
+        except ValueError:
+            timeout = DEFAULT_REPLAY_TIMEOUT_SECONDS
+        threading.Thread(target=prepare, daemon=True).start()
+
+    def _check_manual_replay_archive(self, run):
+        recorder = run.get('recorder')
+        if recorder is None or self.__dict__.get('_manual_replay_archive_run') is not run:
+            return
+        if time.monotonic() >= run['deadline'] or not recorder.thread.is_alive():
+            self._stop_manual_replay_archive()
+        else:
+            self._safe_after(1000, self._check_manual_replay_archive, run)
+
+    def _stop_manual_replay_archive(self, package=None):
+        run = self.__dict__.get('_manual_replay_archive_run')
+        if run is not None and (package is None or run['package'] == package):
+            self.__dict__.pop('_manual_replay_archive_run', None)
+            APKToolApp._finalize_manual_replay_archive(self, run)
+
+    def _finalize_manual_replay_archive(self, run):
+        recorder = run.pop('recorder', None)
+        if recorder is None:
+            return
+        result = recorder.stop()
+        incomplete = (result['status'] != 'stopped' or result['had_interruptions'] or not result['bytes'])
+        label = '归档不完整' if incomplete else '已保存'
+        self._safe_after(0, self._console_line, f"[手动回放日志] {label}：{result['path']}",
+                         'error' if incomplete else 'done')
 
     def _on_clear_play_store(self):
         if not check_device():
@@ -12444,7 +13931,7 @@ class APKToolApp:
 
     def _start_logcat_stream(self, pattern: str, auto_uid: bool = False,
                              require_uid: bool = True):
-        if self._logcat_proc is not None:
+        if self._has_active_logcat():
             self.status_label.config(
                 text=f"正在监听 {self._active_pattern}，请先点击「停止监听」"
             )
@@ -12467,7 +13954,17 @@ class APKToolApp:
         self._active_pattern = pattern
 
         try:
-            self._logcat_proc = start_logcat_stream(pattern, uid)
+            serial = resolve_command_serial([get_adb_path()], subprocess.run) if uid and get_adb_path() else ''
+        except (OSError, ValueError, subprocess.SubprocessError):
+            serial = ''
+        capture = None
+        if uid and re.fullmatch(r'[A-Za-z0-9_.:-]+', serial) and serial not in {'unknown', 'offline'}:
+            capture = dict(package=self.pkg_entry.get().strip(), uid=str(uid), serial=serial,
+                           lines=deque(maxlen=1024))
+        self._manual_replay_capture = capture
+        try:
+            with bound_adb_serial(capture['serial']) if capture else nullcontext():
+                proc = self._logcat_proc = start_logcat_stream(pattern, uid)
         except FileNotFoundError:
             self.status_label.config(text="未找到 ADB 工具")
             return
@@ -12485,37 +13982,189 @@ class APKToolApp:
 
         def _read_stream():
             try:
-                for line in self._logcat_proc.stdout:
-                    if self._logcat_proc is None:
+                for line in proc.stdout:
+                    if self._logcat_proc is not proc:
                         break
+                    if capture is not None and len(line) <= 4096 and any(tag in line for tag in (
+                            'ZGSDK.mediationEvent:', 'ZGSDK.scheduledAds:', 'HealthEventsReporter')):
+                        capture['lines'].append(line.rstrip())
                     if pattern in line:
                         self._safe_after(0, self._console_line, line.rstrip())
             except Exception:
                 pass
+            finally:
+                self._safe_after(0, self._finish_logcat_stream, proc)
 
         self._logcat_thread = threading.Thread(target=_read_stream, daemon=True)
         self._logcat_thread.start()
 
-    def _on_stop_logcat(self):
-        if self._logcat_proc is None:
-            self.status_label.config(text="当前未在监听")
-            return
+    def _has_active_logcat(self):
+        proc = self.__dict__.get('_logcat_proc')
+        if proc is None:
+            return False
+        if proc.poll() is None:
+            return True
+        self._finish_logcat_stream(proc)
+        return False
 
-        stop_logcat_stream(self._logcat_proc)
+    def _finish_logcat_stream(self, proc, stopped=False):
+        if self._logcat_proc is not proc:
+            return
         self._logcat_proc = None
         self._logcat_thread = None
         pattern = self._active_pattern
         self._active_pattern = None
 
         self.monitor_label.config(text="当前未监听", foreground="gray")
-        self.status_label.config(text=f"已停止监听 {pattern}")
-        self._console_line(f"[停止监听: {pattern}]", "done")
+        message = '已停止监听' if stopped else '日志监听已结束'
+        self.status_label.config(text=f'{message} {pattern}')
+        self._console_line(f'[{message}: {pattern}]', 'done')
+
+    def _on_stop_logcat(self):
+        proc = self._logcat_proc
+        if proc is None:
+            self.status_label.config(text="当前未在监听")
+            return
+        stop_logcat_stream(proc)
+        self._finish_logcat_stream(proc, stopped=True)
 
     # ── 字段提取 ──────────────────────────────────────────────────
 
-    def _on_verify_adb_replay(self, sync=False, package_name=None):
-        """Read a bounded snapshot; task writes require the explicit sync button."""
+    def _render_replay_sync_state(self, job):
+        if self.__dict__.get('_closing'):
+            return
+        self._replay_sync_job = job
+        status = self.__dict__.get('manual_replay_status_var')
+        if status is not None:
+            status.set(job['package'] + '：' + replay_status_text(job['result'], job['status']))
+        for name in ('_replay_retry_sync_btn', '_automation_retry_sync_btn'):
+            button = self.__dict__.get(name)
+            if button is not None:
+                if job.get('status') in {'pending', 'failed'}:
+                    button.configure(state=tk.NORMAL)
+                    button.pack(side=tk.RIGHT, padx=6)
+                else:
+                    button.pack_forget()
+
+    def _render_replay_failure(self, result):
+        if self.__dict__.get('_closing'):
+            return
+        self._replay_sync_job = None
+        status = self.__dict__.get('manual_replay_status_var')
+        if status is not None:
+            status.set(self._automation_current_package_name()+'：'+replay_failure_text(result))
+        for name in ('_replay_retry_sync_btn', '_automation_retry_sync_btn'):
+            button = self.__dict__.get(name)
+            if button is not None:
+                button.pack_forget()
+
+    def _on_retry_replay_sync(self, *, load_current=False):
+        if self.__dict__.get('_replay_sync_retry_running'):
+            return
+        if self._automation_running:
+            status = self.__dict__.get('manual_replay_status_var')
+            if status is not None:
+                status.set('自动适配正在运行，请在当前流程结束后重试同步；无需重新播放广告')
+            return
+        job = self.__dict__.get('_replay_sync_job')
+        if load_current:
+            job = current_replay_sync(self._automation_report_store,
+                self.pkg_entry.get().strip(), self.appid_entry.get().strip())
+            if job is not None:
+                self._render_replay_sync_state(job)
+        if not job or job.get('status') not in {'pending', 'failed'}:
+            if job and job.get('status') == 'synced':
+                self._render_replay_sync_state(job)
+                return
+            status = self.__dict__.get('manual_replay_status_var')
+            if status is not None:
+                status.set('当前任务没有待同步的成功结果')
+            return
+        self._replay_sync_retry_running = True
+        def finish(result):
+            self._replay_sync_retry_running = False
+            latest = self.__dict__.get('_replay_sync_job') or {}
+            if self.__dict__.get('_closing') or latest.get('fingerprint') != job.get('fingerprint'):
+                return
+            self._render_replay_sync_state(result)
+        def worker():
+            try:
+                result = deliver_replay_sync(self._automation_report_store, job,
+                    lambda gid, code, text: add_automation_comment_once(
+                        self._automation_asana_client(), gid, code, text))
+            except (OSError, ValueError):
+                result = dict(job, status='failed')
+            self._safe_after(0, finish, result)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stop_manual_replay_watch(self, message=None):
+        self._manual_replay_watch = None
+        status = self.__dict__.get('manual_replay_status_var')
+        if message and status is not None:
+            status.set(message)
+
+    def _manual_replay_watch_is_current(self, watch):
+        return bool(not self.__dict__.get('_closing') and not self._automation_running
+            and self.__dict__.get('_manual_replay_watch') is watch
+            and self.pkg_entry.get().strip() == watch['package']
+            and self.appid_entry.get().strip() == watch['appid']
+            and self.task_uuid_var.get() == 'mediation_test_snow'
+            and self.__dict__.get('_automation_context_version', 0) == watch['version'])
+
+    def _start_manual_replay_watch(self, package_name=None, *, not_before=0):
+        package = self.pkg_entry.get().strip()
+        if (self.__dict__.get('_closing') or self._automation_running
+                or self.task_uuid_var.get() != 'mediation_test_snow'
+                or package_name is not None and package_name != package):
+            return
+        appid = self.appid_entry.get().strip()
+        if not not_before:
+            job = current_replay_sync(self._automation_report_store, package, appid)
+            if job is not None:
+                self._render_replay_sync_state(job)
+                return
+        old = self.__dict__.get('_manual_replay_watch')
+        if old and self._manual_replay_watch_is_current(old):
+            return  # Repeated extraction must not extend the time limit.
+        watch = dict(package=package, appid=appid,
+            version=self.__dict__.get('_automation_context_version', 0),
+            deadline=time.monotonic()+300, started=time.monotonic(), not_before=not_before)
+        self._manual_replay_watch = watch
+        self._tick_manual_replay_watch(watch)
+
+    def _tick_manual_replay_watch(self, watch):
+        if not self._manual_replay_watch_is_current(watch):
+            if self.__dict__.get('_manual_replay_watch') is watch:
+                self._stop_manual_replay_watch()
+            return
+        if time.monotonic() >= watch['deadline']:
+            reason = replay_check_failure_message(watch.get('diagnostic'))
+            self._stop_manual_replay_watch(watch['package']+'：本轮自动核验已结束；'+reason)
+            return
+        if self.__dict__.get('_manual_replay_check_running'):
+            self._safe_after(5000, self._tick_manual_replay_watch, watch)
+            return
+        self._on_verify_adb_replay(sync=True, package_name=watch['package'], watch=watch)
+
+    def _schedule_manual_replay_watch(self, watch, diagnostic):
+        watch['diagnostic'] = diagnostic
+        terminal = {'INVALID_TASK', 'NO_RECENT_TASK', 'REPORT_UNREADABLE', 'REPORT_CONFLICT',
+                    'TASK_EXPIRED', 'APPID_CHANGED', 'TASK_RUNNING', 'NOT_REPLAY_TASK',
+                    'UNCONFIRMED_PARAMETERS', 'NO_AD_IDS', 'CONFIG_MISMATCH', 'UID_MISMATCH',
+                    'DEVICE_CHANGED', 'CLOCK_MISMATCH', 'PROCESS_AMBIGUOUS', 'IDENTITY_CHANGED'}
+        if (diagnostic.get('code') in terminal or diagnostic.get('code') == 'PROCESS_NOT_RUNNING'
+                and time.monotonic()-watch['started'] >= 25):
+            self._stop_manual_replay_watch()
+            return
+        self._safe_after(5000, self._tick_manual_replay_watch, watch)
+
+    def _on_verify_adb_replay(self, sync=False, package_name=None, *, watch=None):
+        """Verify one snapshot, optionally as part of a bounded current-task watch."""
+        status = self.__dict__.get('manual_replay_status_var')
         if self.__dict__.get('_manual_replay_check_running') or self._automation_running:
+            if sync and status is not None:
+                status.set('正在核验，请稍候' if self.__dict__.get('_manual_replay_check_running') else
+                           '自动适配正在运行，本次未核验；请等待当前流程结束后再点击')
             return
         if sync and not self._automation_access_allowed():
             return
@@ -12523,30 +14172,53 @@ class APKToolApp:
         appid = self.appid_entry.get().strip()
         if package_name is not None and package != package_name:
             return
-        status = self.__dict__.get('manual_replay_status_var')
         if self.task_uuid_var.get() != 'mediation_test_snow':
             if status is not None:
                 status.set('当前为动作录制/回放模式，不核验聚合适配结果')
             return
         self._manual_replay_check_running = True
         version = self.__dict__.get('_automation_context_version', 0)
+        allow_backend_recovery = bool(sync and watch is None)
+        credentials = {}
+        bound_gid = ''
+        if allow_backend_recovery:
+            bound_gids = {str(task.gid) for task in (self.__dict__.get('_precheck_tasks') or {}).values()
+                          if task.package_name == package and task.up2_appid == appid}
+            if len(bound_gids) == 1:
+                bound_gid = next(iter(bound_gids))
+            for key, name in (('api_url', 'cp_adapt_api_url_var'), ('x_token', 'cp_adapt_x_token_var'),
+                              ('token', 'cp_adapt_token_var'), ('asana_pat', 'asana_pat_var')):
+                var = self.__dict__.get(name)
+                credentials[key] = var.get().strip() if var is not None else ''
         if status is not None:
             status.set(package + '：正在核对近期展示证据，不重启应用…')
 
-        def complete(context, result, busy=False):
+        def complete(context, result, busy=False, diagnostic=None):
             self._manual_replay_check_running = False
+            if watch is not None and not self._manual_replay_watch_is_current(watch):
+                if self.__dict__.get('_manual_replay_watch') is watch:
+                    self._stop_manual_replay_watch()
+                return
+            if watch is not None and time.monotonic() >= watch['deadline']:
+                self._stop_manual_replay_watch(package+'：自动核验时间已到，原任务结果未更改')
+                return
             if (self.__dict__.get('_closing') or self._automation_running
                     or self.pkg_entry.get().strip() != package
                     or self.appid_entry.get().strip() != appid
                     or self.task_uuid_var.get() != 'mediation_test_snow'
                     or self.__dict__.get('_automation_context_version', 0) != version):
                 return
-            latest = current_task_context(self._automation_report_store, package, appid)
+            latest = current_task_context(self._automation_report_store, package, appid,
+                allow_backend_recovery=allow_backend_recovery, bound_task_gid=bound_gid)
             if context and (not latest or latest['path'] != context['path']
+                            or latest['task_gid'] != context['task_gid']
                             or latest['updated_at'] != context['updated_at']):
+                if watch is not None:
+                    self._stop_manual_replay_watch(package+'：任务记录已变化，已结束旧任务核验')
                 return
-            message = (display_check_message(result) if context else
-                       '未找到本包与 AppID 匹配的近期回放任务；请先在自动化适配中带入并校对任务')
+            message = (display_check_message(result).replace('点击“核验并同步回放结果”更新任务', '正在保存并同步结果')
+                       if result and result.get('ok') else
+                       replay_check_failure_message(diagnostic))
             if busy:
                 message = '当前设备流程繁忙，本次跳过核验；原任务结果未更改'
             if status is not None:
@@ -12554,28 +14226,86 @@ class APKToolApp:
             if result and result.get('ok'):
                 self._console_line('[回放补验] ' + message, 'done')
                 if sync:
+                    self._manual_replay_watch = None
                     self._apply_verified_adb_replay_context(context)
-            elif sync:
+            elif sync and watch is None:
                 self._console_line('[回放补验] ' + message, 'error')
+            if watch is not None and self.__dict__.get('_manual_replay_watch') is watch:
+                self._schedule_manual_replay_watch(watch, diagnostic or {})
 
         def worker():
             context = result = None
             busy = False
+            diagnostic = {}
             try:
                 with execution_for(self).try_hold() as acquired:
                     busy = not acquired
                     if acquired:
-                        context = current_task_context(self._automation_report_store, package, appid)
+                        context = current_task_context(self._automation_report_store, package, appid,
+                            diagnostics=diagnostic, allow_backend_recovery=allow_backend_recovery,
+                            bound_task_gid=bound_gid)
+                        if context and context.get('backend_recovery'):
+                            backend = {k: credentials[k] for k in ('api_url', 'x_token', 'token')}
+                            fields = read_manual_max_replay_fields(package, appid, **backend)
+                            pat = credentials['asana_pat']
+                            if fields and pat:
+                                client = build_asana_client(pat)
+                                raw_task = client.tasks.get_task(context['task_gid'],
+                                    opt_fields=['gid', 'name', 'notes', 'completed'])
+                                remote = parse_asana_precheck_task(raw_task)
+                                if (remote.completed or (remote.gid, remote.package_name, remote.up2_appid)
+                                        != (context['task_gid'], package, appid)):
+                                    diagnostic.update(code='IDENTITY_CHANGED')
+                                    self._safe_after(0, complete, context, None, False, diagnostic)
+                                    return
+                                stories = client.stories.get_stories_for_task(
+                                    context['task_gid'], opt_fields=['text', 'resource_subtype', 'type', 'created_at'])
+                                if stories is None or classify_precheck_workflow_status(list(stories))[0].startswith('已加黑'):
+                                    fields = None
+                            if not fields or not pat:
+                                diagnostic.update(code='UNCONFIRMED_PARAMETERS')
+                                self._safe_after(0, complete, context, None, False, diagnostic)
+                                return
+                            context.update(fields=fields, backend=backend,
+                                expectation=ReplayExpectation.from_values(fields['插屏聚合id'],
+                                    fields['激励视频聚合id'], fields['最终判断']))
                         if context:
+                            if watch is not None:
+                                if watch.get('report_path') not in (None, context['path']):
+                                    diagnostic.update(code='IDENTITY_CHANGED')
+                                    self._safe_after(0, complete, context, None, False, diagnostic)
+                                    return
+                                watch['report_path'] = context['path']
+                                context['not_before'] = max(context['not_before'], watch.get('not_before', 0))
                             ok, uid = get_app_uid(package)
                             if ok:
+                                archive_run = self.__dict__.get('_manual_replay_archive_run') or {}
+                                recorder = archive_run.get('recorder')
+                                capture = self.__dict__.get('_manual_replay_capture')
+                                options = {}
+                                if (recorder and archive_run['appid'] == appid
+                                        and (recorder.package, recorder.uid) == (package, str(uid))):
+                                    options = dict(captured_lines=recorder.replay_lines(),
+                                                   expected_serial=recorder.device_serial,
+                                                   merge_captured=True)
+                                    context['capture'] = options
+                                elif capture and (capture['package'], capture['uid']) == (package, str(uid)):
+                                    lines = tuple(capture['lines'].copy())
+                                    if lines:
+                                        options = dict(captured_lines=lines, expected_serial=capture['serial'],
+                                                       merge_captured=True)
+                                        context['capture'] = options
                                 result = check_current_device_replay(get_adb_path(), package,
                                     appid, uid, context['expectation'],
-                                    not_before=context['not_before'], allow_loaded_anchor=True)
+                                    not_before=context['not_before'], allow_loaded_anchor=True,
+                                    diagnostics=diagnostic, **options)
+                            else:
+                                diagnostic.update(code='DEVICE_UNCONFIRMED')
             except Exception:
                 # A failed optional read is not a failed adaptation result.
                 result = None
-            self._safe_after(0, complete, context, result, busy)
+                diagnostic.update(code='READ_FAILED')
+            self._safe_after(0, complete, context, result, busy, diagnostic)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -12598,8 +14328,13 @@ class APKToolApp:
                     and getattr(task, 'up2_appid', '') == appid):
                 self._automation_precheck_item_id = item_id
                 break
-        self._automation_log('从 ADB 手动复测核验同步：只核对现有展示，不重新启动应用')
-        self._automation_start_replay(snapshot_only=True)
+        self._automation_log('从 ADB 手动复测核验同步：核对现有展示，保留应用和手动监听')
+        options = dict(context.get('capture') or {})
+        if context.get('backend'):
+            options['backend'] = context['backend']
+        if options:
+            options['not_before'] = context.get('not_before', 0)
+        self._automation_start_replay(snapshot_only=True, **({'snapshot_options': options} if options else {}))
 
     def _on_extract_fields(self, *, deep=True, package_name=None):
         """Read logs, then automatically supplement incomplete results by default."""
@@ -12637,7 +14372,7 @@ class APKToolApp:
                 # Separate optional read so parameter extraction/popups do not
                 # wait for device verification or write any task outcomes.
                 if self.__dict__.get('manual_replay_status_var') is not None:
-                    self._safe_after(0, lambda: self._on_verify_adb_replay(False, package_name))
+                    self._safe_after(0, lambda: self._start_manual_replay_watch(package_name))
 
         def _run():
             started = time.monotonic()
@@ -12703,8 +14438,16 @@ class APKToolApp:
             ("插屏聚合id", data.get("插屏聚合id", "")),
             ("归因平台", data.get("归因平台", "")),
         ]
+        from admob_preferences import admob_preference_candidate_rows
+        fields.extend(admob_preference_candidate_rows(data))
         from firebase_ad_config import parameter_evidence_rows
         fields.extend(parameter_evidence_rows(data))
+        if data.get('_levelplay_unity_pending_validation'):
+            from levelplay_config import levelplay_submission_note
+            fields.append(('LevelPlay广告位说明', levelplay_submission_note(data)))
+        from af_key_validation import key_display_note
+        if key_display_note(data):
+            fields.append(('af_key说明', key_display_note(data)))
 
         from detection_history import evidence_lines as detection_history_lines
         fields.extend(('复检历史候选', line) for line in detection_history_lines(data))
@@ -12789,7 +14532,7 @@ class APKToolApp:
 
         # SDK 列表
         if sdk_list:
-            _add_row(scroll_frame, "", "", None)  # 空行分隔
+            ttk.Separator(scroll_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=6)
             for sdk in sdk_list:
                 label = f"{sdk['名称']} SDK Key"
                 key_val = sdk.get("key", "")
@@ -12825,10 +14568,12 @@ class APKToolApp:
         if data.get('_manual_extraction'):
             def sync_current_replay():
                 package = (data.get('_manual_extraction') or {}).get('package')
-                popup.destroy()
                 self._on_verify_adb_replay(sync=True, package_name=package)
-            ttk.Button(btn_frame, text="核验并同步回放结果",
-                       command=sync_current_replay).pack(side=tk.LEFT, padx=6)
+            more = ttk.Menubutton(btn_frame, text='更多操作')
+            menu = tk.Menu(more, tearoff=False)
+            menu.add_command(label='重新核对当前日志', command=sync_current_replay)
+            more.configure(menu=menu)
+            more.pack(side=tk.LEFT, padx=6)
 
         if data.get('_device_supplements_deferred'):
             def _deep_probe():
@@ -12855,8 +14600,16 @@ class APKToolApp:
             f"最终判断:{aggregation_verdict_display(data)}",
             f"初始Activity:{data.get('初始Activity', '')}",
         ]
+        from admob_preferences import admob_preference_candidate_rows
+        lines.extend(f'{label}:{value}' for label, value in admob_preference_candidate_rows(data))
         from firebase_ad_config import parameter_evidence_rows
         lines.extend(label+':'+value for label, value in parameter_evidence_rows(data))
+        if data.get('_levelplay_unity_pending_validation'):
+            from levelplay_config import levelplay_submission_note
+            lines.append('LevelPlay广告位说明:' + levelplay_submission_note(data))
+        from af_key_validation import key_display_note
+        if key_display_note(data):
+            lines.append('af_key说明:'+key_display_note(data))
         if data.get("_topon_init_call_detected"):
             lines.append("聚合初始化线索:检测到 ThinkUp/TopOn 初始化调用，参数待验证")
         if data.get("_admob_assets_pending_validation"):
@@ -12908,6 +14661,11 @@ class APKToolApp:
         if not pkg:
             self.status_label.config(text="请先在「配置」中填写包名")
             return
+        detected_package = (data.get('_detector_package') or
+                            (data.get('_manual_extraction') or {}).get('package'))
+        if detected_package and detected_package != pkg:
+            self.status_label.config(text="提取结果属于其他包名，请重新提取当前应用")
+            return
         unsupported_aggregation = aggregation_gate_issue(data) or applovin_key_gate_issue(data)
         if unsupported_aggregation:
             self.status_label.config(
@@ -12915,5 +14673,11 @@ class APKToolApp:
             )
             return
         url = build_backend_url(data, pkg)
+        if not url.startswith(("http://", "https://")):
+            self.status_label.config(text="请先设置后台网页地址 CP_ADAPT_WEB_ORIGIN")
+            return False
         webbrowser.open(url)
-        self.status_label.config(text="已在浏览器打开后台页面，请确认信息后提交")
+        from af_key_validation import key_display_note
+        note = key_display_note(data)
+        self.status_label.config(text=("已打开后台；af_key" + note if note else
+                                       "已在浏览器打开后台页面，请确认信息后提交"))

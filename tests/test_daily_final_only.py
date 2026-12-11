@@ -48,7 +48,7 @@ def test_future_asana_comments_use_phenomenon_and_manual_check():
     assert '广告回放未确认真实展示，待人工验证' in text and '人工检查：' in text
 
 
-def test_package_task_merge_uses_latest_comment_and_retains_reviews_only_in_metadata():
+def test_package_task_merge_uses_latest_comment_and_lists_reviews_separately():
     rows=[{'gid':'1','name':'聚合/动作适配com.ok'},
           {'gid':'2','name':'聚合/动作适配com.ok'},
           {'gid':'3','name':'聚合/动作适配com.pending'},
@@ -63,7 +63,8 @@ def test_package_task_merge_uses_latest_comment_and_retains_reviews_only_in_meta
     r=generate_daily_asana_summary(c,'project',date(2026,10,22))
     assert r['aggregation_success_count']==1 and r['issue_count']==0 and r['review_count']==1
     assert r['skipped_task_gids']==['4']
-    assert 'com.pending' not in r['text'] and '待人工验证' not in r['text']
+    assert '0个聚合适配问题' in r['text']
+    assert '1个待人工检查\ncom.pending：检测现象已备注，待人工检查' in r['text']
     assert r['text'].count('com.ok')==1
 
 

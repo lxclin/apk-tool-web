@@ -6,6 +6,11 @@ from automation_timing import ElapsedBudget
 TOTAL_SECONDS = 360
 MAX_ROUNDS = 3
 MULTI_ID_ROUND_SECONDS = 120
+# A fresh process needs startup, its first scheduled trigger and time to
+# observe a request. This admission threshold never truncates a live request.
+STARTUP_RESERVE_SECONDS = 15
+REQUEST_OBSERVATION_SECONDS = 15
+DEFAULT_FIRST_TRIGGER_SECONDS = 15
 BUDGET_REVIEW = 'REPLAY_BUDGET_REVIEW'
 ROTATION_REVIEW = 'REPLAY_ROTATION_REVIEW'
 REVIEW_CODES = frozenset({BUDGET_REVIEW, ROTATION_REVIEW})
@@ -14,6 +19,18 @@ _active = ContextVar('replay_rotation_budget', default=None)
 
 def current_budget():
     return _active.get()
+
+
+def minimum_start_budget(result=None, pending=()):
+    import math
+    timing = (result or {}).get('replay_startup_timing') or {}
+    delays = timing.get('first_trigger_seconds_by_type') or {}
+    values = [delays.get(kind, DEFAULT_FIRST_TRIGGER_SECONDS) for kind in pending]
+    valid = [v if isinstance(v, (int, float)) and not isinstance(v, bool)
+             and math.isfinite(v) and v >= 0 else DEFAULT_FIRST_TRIGGER_SECONDS for v in values]
+    # One verified format is sufficient under the existing acceptance rule.
+    delay = min(valid) if valid else DEFAULT_FIRST_TRIGGER_SECONDS
+    return STARTUP_RESERVE_SECONDS + max(DEFAULT_FIRST_TRIGGER_SECONDS, delay) + REQUEST_OBSERVATION_SECONDS
 
 
 @contextmanager
@@ -36,7 +53,9 @@ def failure_kind(state):
     message = str(state.get('last_failure_reason', '')).strip().casefold().rstrip('.')
     if state.get('last_failure_platform') == 'admob' and code == '0' and message == 'internal error':
         return 'internal'
-    if state.get('last_failure_platform') == 'admob' and code == '3':
+    if (state.get('last_failure_platform') == 'admob' and code == '3'
+            and (not message or 'no fill' in message or 'no ads meet ecpm floor' in message
+                 or message == '未满足 ecpm 底价')):
         return 'no_fill'
     if state.get('last_failure_platform') == 'admob' and code:
         return ''

@@ -82,6 +82,13 @@ def test_unrelated_intent_extras_and_urls_cannot_claim_target_ownership():
     assert result['reason_code'] == 'SYSTEM_DIALOG_FOREGROUND'
 
 
+def test_running_target_can_still_be_blocked_by_permission_activity():
+    run, _ = fake_runner(pids='77')
+    result = collect(run)
+    assert result['process_state'] == 'running'
+    assert result['reason_code'] == 'SYSTEM_DIALOG_FOREGROUND'
+
+
 @pytest.mark.parametrize('tag,message', [
     ('am_crash', '[0,42,com.example.game,123,java.lang.RuntimeException,failed]'),
     ('AndroidRuntime', 'FATAL EXCEPTION: main\n'+entry('Process: com.example.game, PID: 42', tag='AndroidRuntime', pid=42)),

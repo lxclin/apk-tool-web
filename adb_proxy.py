@@ -20,9 +20,11 @@ from pathlib import Path
 import websockets
 from websockets.asyncio.server import serve as ws_serve
 
+from af_key_validation import key_display_note, usable_af_key
 from adb_pusher import (
     PackageRuntimeMonitor,
     build_apkcombo_search_url,
+    build_backend_url,
     build_clear_cache_cmd as _build_clear_cache,
     build_force_stop_cmd as _build_force_stop,
     build_get_uid_cmd as _build_get_uid,
@@ -31,6 +33,7 @@ from adb_pusher import (
     build_zygote_build_cmd as _build_zygote_build,
     check_device as _check_device,
     download_artifact_filename,
+    dump_apk_android_manifest,
     extract_uid_from_dumpsys,
     get_app_uid,
     parse_autodetector_fields,
@@ -53,9 +56,12 @@ from automation_adaptation import (
     build_aggregation_assessment,
     detect_aggregation_with_one_retry,
     has_aggregation_type,
+    reconcile_detection_result,
     submit_backend_via_api,
     update_asana_aggregation_notes,
 )
+from appsflyer_supplement import has_appsflyer_lookup_evidence, supplement_af_key
+from automation_timing import operation_budget
 from daily_summary import generate_daily_asana_summary
 from auto_asana.main import build_asana_client
 from web_precheck import load_today_precheck_tasks, run_web_precheck
@@ -189,14 +195,35 @@ def _extract_fields() -> dict:
     return parse_autodetector_fields(lines)
 
 
+def _web_af_key_fields(fields: dict, package_name: str) -> dict:
+    detected_package = str(fields.get('_detector_package') or '').strip()
+    if detected_package and detected_package != package_name:
+        return {**fields, '_backend_af_key': '', '_af_key_note': '提取结果属于其他包名，请重新提取当前应用'}
+    has_unverified_runtime_slot = (fields.get('_af_key_status') == 'candidate'
+                                   and fields.get('_af_key_runtime_slots'))
+    if (fields.get('ok') and detected_package and not fields.get('_runtime_code')
+            and not fields.get('_detection_environment_review') and not fields.get('_af_key_lookup')
+            and not usable_af_key(fields, package_name=package_name)
+            and (fields.get('_autodetector_report_complete') or has_unverified_runtime_slot)
+            and has_appsflyer_lookup_evidence(fields)):
+        ok, uid = get_app_uid(detected_package)
+        if ok:
+            with operation_budget(12):
+                fields = supplement_af_key(fields, _find_adb(), uid,
+                    manifest_reader=dump_apk_android_manifest, expected_package=detected_package)
+    return {
+        **fields,
+        '_backend_af_key': usable_af_key(fields, package_name=package_name),
+        '_af_key_note': key_display_note(fields),
+    }
+
+
 # ── 配置路径 ─────────────────────────────────────────────────────
 
 CONFIG_DEFAULT = os.path.expanduser(
-    "~/Documents/test/适配动作与聚合参数获取_260518/config.json"
+    os.getenv("APK_TOOL_CONFIG_PATH", os.path.join(os.getenv("APK_TOOL_WORK_DIR", "~/APK Tool"), "config.json"))
 )
-WORK_DIR_DEFAULT = os.path.expanduser(
-    "~/Documents/test/适配动作与聚合参数获取_260518"
-)
+WORK_DIR_DEFAULT = os.path.expanduser(os.getenv("APK_TOOL_WORK_DIR", "~/APK Tool"))
 
 
 def _read_config(path: str) -> dict:
@@ -554,7 +581,15 @@ async def handle_connection(ws):
                     await ws.send(json.dumps({"type": "error", "text": "没有已连接的设备"}))
                     continue
                 await ws.send(json.dumps({"type": "cmd_display", "text": "adb logcat -d | grep ZGSDK.AutoDetector (字段提取)"}))
-                extracted = _extract_fields()
+                extracted = await asyncio.to_thread(_extract_fields)
+                detected_package = str(extracted.get('_detector_package') or '').strip()
+                package_name = str(msg.get('package_name') or detected_package).strip()
+                extracted = await asyncio.to_thread(_web_af_key_fields, extracted, package_name)
+                if extracted.get('ok') and package_name and detected_package in {'', package_name}:
+                    prefill_url = build_backend_url(extracted, package_name)
+                    if prefill_url.startswith(('http://', 'https://')):
+                        extracted['backend_prefill_url'] = prefill_url
+                        extracted['backend_prefill_package'] = package_name
                 await ws.send(json.dumps({"type": "extracted_fields", **extracted}))
 
             elif msg_type == "automation_extract_fields":
@@ -586,6 +621,9 @@ async def handle_connection(ws):
                     runtime_reset=runtime_monitor.reset,
                 )
                 if isinstance(result.get("fields"), dict):
+                    result["fields"] = await asyncio.to_thread(_web_af_key_fields, result["fields"], package_name)
+                    if result.get("code") == "AF_KEY_EMPTY" and result["fields"].get("_backend_af_key"):
+                        result = reconcile_detection_result(result)
                     result["assessment"] = build_aggregation_assessment(
                         result["fields"]
                     )

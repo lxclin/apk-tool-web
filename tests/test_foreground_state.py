@@ -125,7 +125,7 @@ def test_inconclusive_foreground_prevents_download_rule_and_repeated_probe():
     app._automation_fields = result['fields']
     assert app._automation_complete_foreground_review_sync() is False
     assert app._automation_comment_review.call_args.args[0] == REVIEW_CODE
-    assert app._automation_comment_review.call_args.args[2] == REVIEW_STATUS
+    assert app._automation_comment_review.call_args.args[2] == '检测时进入其他应用'
 
 
 def test_changed_focus_during_network_probe_cannot_become_white_package():

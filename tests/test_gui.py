@@ -522,13 +522,13 @@ class TestDeferredAutomationFailure:
             "item-1", "af_key为空"
         )
 
-    def test_other_failures_keep_generic_status(self):
+    def test_ad_id_failure_uses_parameter_review_status(self):
         app = self._app(attempt=1)
 
         app._automation_mark_failed("广告 ID 为空", code="AD_IDS_EMPTY")
 
         app._automation_set_status.assert_called_once_with(
-            "自动化失败", "#e53935"
+            "参数待确认", "#e53935"
         )
 
     def test_missing_package_is_requeued_without_failure_status(self):
@@ -621,11 +621,12 @@ class TestDeferredAutomationFailure:
 
 
 class TestAppInit:
-    def test_default_config_paths_use_latest_directory(self):
+    def test_default_config_paths_are_portable(self):
+        from pathlib import Path
         from gui import CONFIG_DEFAULT, WORK_DIR_DEFAULT
 
-        assert CONFIG_DEFAULT == "/Users/a1506/Documents/适配动作与聚合参数获取_260629/config.json"
-        assert WORK_DIR_DEFAULT == "/Users/a1506/Documents/适配动作与聚合参数获取_260629"
+        assert CONFIG_DEFAULT == str(Path.home() / "APK Tool" / "config.json")
+        assert WORK_DIR_DEFAULT == str(Path.home() / "APK Tool")
 
     def test_creates_main_window_with_title(self):
         root = tk.Tk()
@@ -673,7 +674,7 @@ class TestAppInit:
         finally:
             root.destroy()
 
-    def test_cp_candidate_dialog_shows_and_updates_selected_count(self):
+    def test_cp_candidate_dialog_filters_priority_and_preserves_selection(self):
         root = tk.Tk()
         try:
             from tkinter import ttk
@@ -738,6 +739,29 @@ class TestAppInit:
                 )
                 assert count_label.cget("text") == "当前已勾选 1 / 2 个 CP"
 
+                tree = next(widget for widget in widgets if isinstance(widget, ttk.Treeview))
+                priority_filter = next(
+                    widget for widget in widgets if isinstance(widget, ttk.Combobox)
+                )
+
+                def filter_by(priority):
+                    priority_filter.set(priority)
+                    priority_filter.event_generate("<<ComboboxSelected>>")
+
+                root.update()
+                assert priority_filter.get() == "全部"
+                assert tree.get_children() == ("0", "1")
+                filter_by("低")
+                assert tree.get_children() == ("1",)
+                assert count_label.cget("text") == "当前已勾选 1 / 2 个 CP（1 个在当前筛选中隐藏）"
+                filter_by("中")
+                assert tree.get_children() == ()
+                assert any(
+                    isinstance(widget, ttk.Label)
+                    and widget.cget("text") == "当前优先级无候选包体"
+                    for widget in widgets
+                )
+
                 clear_button = next(
                     widget
                     for widget in widgets
@@ -746,6 +770,40 @@ class TestAppInit:
                 )
                 clear_button.invoke()
                 assert count_label.cget("text") == "当前已勾选 0 / 2 个 CP"
+                filter_by("高")
+                assert tree.get_children() == ("0",)
+                assert tree.set("0", "selected") == "☐"
+                root.update_idletasks()
+                x, y, _, _ = tree.bbox("0", "selected")
+                tree.event_generate("<ButtonRelease-1>", x=x + 2, y=y + 2)
+                assert tree.set("0", "selected") == "☑"
+
+                filter_by("全部")
+                assert tree.get_children() == ("0", "1")
+                assert tree.set("0", "selected") == "☑"
+                assert tree.set("1", "selected") == "☐"
+
+                filter_by("低")
+                restore_button = next(
+                    widget for widget in widgets
+                    if isinstance(widget, ttk.Button) and widget.cget("text") == "恢复默认勾选"
+                )
+                clear_button.invoke()
+                restore_button.invoke()
+                submit_button = next(
+                    widget for widget in widgets
+                    if isinstance(widget, ttk.Button)
+                    and widget.cget("text") == "将勾选的 1 个 CP 分配为 rain"
+                )
+                with patch("gui.messagebox.askyesno", return_value=True), \
+                     patch("gui.threading.Thread", ImmediateThread), \
+                     patch.object(app, "_safe_after"), \
+                     patch("gui.assign_cp_candidates", return_value={}) as assign:
+                    submit_button.invoke()
+                assign.assert_called_once_with(
+                    ["com.high.game"], api_url="http://example.test/cp_adapt/list",
+                    x_token="x", token="fixed", assignee="rain", user_name="rain",
+                )
         finally:
             root.destroy()
 
@@ -775,6 +833,7 @@ class TestAppInit:
                 "sync_sa_file": "/tmp/saved-sa.json",
                 "sync_proxy_url": "http://127.0.0.1:9999",
                 "sync_parent_task_gid": "saved-parent",
+                "sync_use_configured_parent": True,
                 "sync_cp_adapt_api_url": "http://example.test/list",
                 "sync_cp_adapt_x_token": "saved-x-token",
                 "sync_cp_adapt_token": "saved-token",
@@ -791,6 +850,7 @@ class TestAppInit:
                 assert app.sa_file_var.get() == "/tmp/saved-sa.json"
                 assert app.proxy_url_var.get() == "http://127.0.0.1:9999"
                 assert app.parent_task_gid_var.get() == "saved-parent"
+                assert app.use_configured_parent_var.get() is True
                 assert app.cp_adapt_api_url_var.get() == "http://example.test/list"
                 assert app.cp_adapt_x_token_var.get() == "saved-x-token"
                 assert app.cp_adapt_token_var.get() == "saved-token"
@@ -802,17 +862,17 @@ class TestAppInit:
         ("value", "expected"),
         [
             (
-                "https://app.asana.com/1/1208177697797743/inbox/1215092689545020/"
+                "https://app.asana.com/1/1000000000000003/inbox/1215092689545020/"
                 "item/1217521692661986/story/1217521755962741",
                 "1217521692661986",
             ),
             (
-                "https://app.asana.com/1/1208177697797743/project/1215092379542969/"
+                "https://app.asana.com/1/1000000000000003/project/1000000000000002/"
                 "task/1216098488026009",
                 "1216098488026009",
             ),
             (
-                "https://app.asana.com/0/1215092379542969/1216098488026009",
+                "https://app.asana.com/0/1000000000000002/1216098488026009",
                 "1216098488026009",
             ),
             ("1217521692661986", "1217521692661986"),
@@ -837,7 +897,7 @@ class TestAppInit:
             with patch.object(root, "mainloop"), patch("gui.save_gui_settings") as save:
                 app = APKToolApp(root)
                 app.parent_task_url_var.set(
-                    "https://app.asana.com/1/1208177697797743/inbox/1215092689545020/"
+                    "https://app.asana.com/1/1000000000000003/inbox/1215092689545020/"
                     "item/1217521692661986/story/1217521755962741"
                 )
 
@@ -845,6 +905,8 @@ class TestAppInit:
 
                 assert app.parent_task_gid_var.get() == "1217521692661986"
                 assert app._settings["sync_parent_task_gid"] == "1217521692661986"
+                assert app.use_configured_parent_var.get() is True
+                assert app._settings["sync_use_configured_parent"] is True
                 assert "已填充并保存" in app.parent_task_url_status_label.cget("text")
                 save.assert_called()
         finally:
@@ -1053,6 +1115,68 @@ class TestAppInit:
                     "数据同步",
                 ]
                 assert app.automation_replay_timeout_var.get() == "300"
+        finally:
+            root.destroy()
+
+    def test_daily_summary_panda_button_shows_and_copies_report(self):
+        from datetime import date, datetime
+        from types import SimpleNamespace
+        from gui import APKToolApp, SHANGHAI_TZ
+
+        root = tk.Tk()
+        try:
+            app = APKToolApp(root)
+            app._main_notebook.select(app._daily_summary_tab)
+            root.update()
+            assert app.daily_summary_date_var.get() == datetime.now(SHANGHAI_TZ).date().isoformat()
+            app.daily_summary_date_var.set("2026-12-01")
+            app.project_gid_var.set("99")
+            app.asana_pat_var.set("test-pat")
+            report = "12.1 rain com.demo聚合/动作适配com.demo 聚合回放失败\n\nhttps://app.asana.com/0/99/34/55/f"
+            with patch("gui.threading.Thread", ImmediateThread), \
+                 patch("gui.generate_daily_asana_panda_issues", return_value={
+                     "section_name": "12.1执行", "task_count": 1, "issue_count": 1, "text": report,
+                 }) as generate:
+                app._daily_panda_issues_btn.invoke()
+            assert generate.call_args.args[1:] == ("99", date(2026, 12, 1))
+            assert "1 条 @panda 问题" in app._daily_summary_status.cget("text")
+            assert app.daily_summary_text.get("1.0", "end-1c") == report
+            assert str(app._daily_panda_issues_btn.cget("state")) == tk.NORMAL
+            assert app._daily_summary_result_frame.cget("text") == "输出预览 · 2026-12-01"
+            url = report.splitlines()[-1]
+            assert tuple(map(str, app.daily_summary_text.tag_ranges("asana_link"))) == ("3.0", f"3.{len(url)}")
+            root.update_idletasks()
+            x, y, _, _ = app.daily_summary_text.bbox("3.1")
+            with patch("webbrowser.open") as open_url:
+                app._open_daily_summary_link(SimpleNamespace(x=x + 1, y=y + 1))
+            open_url.assert_called_once_with(url)
+
+            buttons = {widget.cget("text"): widget
+                       for widget in app._daily_panda_issues_btn.master.winfo_children()
+                       if isinstance(widget, tk.ttk.Button)}
+            assert list(buttons) == ["生成总结", "生成 @panda 问题", "一键复制"]
+            copy_button = buttons["一键复制"]
+            with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as copy:
+                copy_button.invoke()
+            copy.assert_called_once_with(report)
+            assert "1 条 @panda 问题" in app._daily_summary_status.cget("text")
+
+            partial = {"task_count": 2, "read_count": 1, "issue_count": 1,
+                       "failed_tasks": [{"gid": "35"}], "text": report}
+            complete = {**partial, "read_count": 2, "failed_tasks": []}
+            with patch("gui.threading.Thread", ImmediateThread), \
+                 patch("gui.generate_daily_asana_panda_issues", side_effect=[
+                     partial, complete, RuntimeError("连接失败"),
+                 ]) as generate:
+                app._daily_panda_issues_btn.invoke()
+                assert "1 个任务读取失败" in app._daily_summary_status.cget("text")
+                app._daily_panda_issues_btn.invoke()
+                assert generate.call_args.kwargs == {}
+                assert "已读取 2/2 个任务" in app._daily_summary_status.cget("text")
+                app._daily_panda_issues_btn.invoke()
+            assert "生成失败" in app._daily_summary_status.cget("text")
+            assert app.daily_summary_text.get("1.0", "end-1c") == ""
+            assert str(copy_button.cget("state")) == tk.DISABLED
         finally:
             root.destroy()
 
@@ -1474,7 +1598,7 @@ class TestAutomationBatchActions:
                     "AUTOMATION_PREPARE_FAILED",
                     "聚合参数提取失败: 构建脚本执行失败",
                 )
-                assert app._automation_status.cget("text") == "自动化失败"
+                assert app._automation_status.cget("text") == "参数提取异常"
         finally:
             root.destroy()
 
@@ -2172,6 +2296,13 @@ class TestAutomationBatchActions:
         app._automation_comment_failure = MagicMock()
         app._automation_persist_detected_failure_fields_sync = MagicMock()
         app._automation_clear_inferred_backend_sync = MagicMock()
+        app._automation_current_task_gid = lambda: 'task-1'
+        app._automation_current_appid = lambda: 'app-1'
+        app._automation_report_event = MagicMock()
+        app._automation_comment_review = MagicMock()
+        app._automation_fill_asana_sync = MagicMock()
+        for name in ('cp_adapt_api_url_var', 'cp_adapt_x_token_var', 'cp_adapt_token_var', 'cp_adapt_assign_var'):
+            setattr(app, name, MagicMock(**{'get.return_value': 'test-value'}))
         detection = {
             "ok": False,
             "code": "APP_LAUNCH_NOT_CONFIRMED",
@@ -2185,11 +2316,18 @@ class TestAutomationBatchActions:
         }
         with patch("gui.PackageRuntimeMonitor"), patch(
             "gui.detect_aggregation_with_one_retry", return_value=detection
-        ), patch("gui.reconcile_detection_result", side_effect=lambda result: result):
+        ), patch("gui.reconcile_detection_result", side_effect=lambda result: result), patch(
+            'gui.private_feature_enabled', return_value=True
+        ), patch('gui.clear_backend_adaptation_via_api', return_value={
+            'ok': True, 'backend_record': {'attribution_platform': 'Adjust'}
+        }) as clear:
             assert app._automation_process_current_task_sync() is False
 
         app._automation_clear_inferred_backend_sync.assert_not_called()
-        comment = app._automation_comment_failure.call_args.args
+        clear.assert_not_called()
+        app._automation_fill_asana_sync.assert_not_called()
+        assert app._automation_comment_review.call_args.kwargs['write_comment'] is False
+        comment = app._automation_comment_review.call_args.args
         assert comment[0] == "APP_LAUNCH_NOT_CONFIRMED"
         assert "G99复核：未取得该包的崩溃堆栈" in comment[1]
         assert "运行状态说明：应用任务被移除" in comment[1]
@@ -2752,7 +2890,8 @@ class TestAutomationBatchActions:
     ):
         root = tk.Tk()
         try:
-            from gui import APKToolApp
+            from gui import (APKToolApp, build_push_config_cmd, build_zygote_build_cmd,
+                             build_open_app_cmd)
 
             config_path = tmp_path / "config.json"
             config_path.write_text('{"data": [{}]}', encoding="utf-8")
@@ -2782,7 +2921,7 @@ class TestAutomationBatchActions:
                          "_automation_device_health_sync",
                          return_value=MagicMock(ok=True, checks=[]),
                      ), \
-                     patch.object(app, "_automation_run_command_sync") as mock_command, \
+                     patch.object(app, "_automation_run_command_sync", return_value="") as mock_command, \
                      patch.object(
                          app,
                          "_automation_extract_logcat_fields",
@@ -2802,12 +2941,24 @@ class TestAutomationBatchActions:
                 assert app.appid_entry.get() == "up2-appid"
                 assert app.task_uuid_var.get() == "mediation_test_snow"
                 assert app.uid_var.get() == "10123"
-                assert result == detected
-                assert mock_command.call_count == 3
+                # History is intentionally returned alongside the unchanged
+                # current parameters; it must not alter the detector fixture.
+                assert {k: v for k, v in result.items() if k != '_launch_detection_history'} == detected
+                assert '_launch_detection_history' not in detected
+                history = result['_launch_detection_history']
+                assert len(history) == 1 and history[0]['attempt'] == 1
+                assert history[0]['package'] == 'com.batch.game'
+                assert history[0]['parameters']['af_key'] == detected['af_key']
+                assert history[0]['ad_units']['插屏聚合id'] == [detected['插屏聚合id']]
+                assert mock_command.call_args_list == [
+                    call(build_push_config_cmd(str(config_path)), cwd=None, timeout=45, respect_control=True),
+                    call(build_zygote_build_cmd(str(tmp_path)), cwd=str(tmp_path), timeout=180, respect_control=True),
+                    call(build_open_app_cmd('com.batch.game'), cwd=None, timeout=20, respect_control=True),
+                ]
         finally:
             root.destroy()
 
-    def test_notification_then_guest_entry_precedes_admob_detection(self, tmp_path):
+    def test_notification_then_guest_entry_precedes_admob_detection(self, tmp_path, monkeypatch):
         root = tk.Tk()
         try:
             from gui import APKToolApp
@@ -2827,21 +2978,37 @@ class TestAutomationBatchActions:
                        [node("Continue with Google"), guest]]
             detected = {"ok": True, "最终判断": "admob聚合（自动化检测确认）",
                         "归因平台": "Adjust", "插屏聚合id": "ca-app-pub-1710697774717409/2895043681"}
+            events = []
+            now = [0.]
+            monkeypatch.setattr('gui.time.monotonic', lambda: now[0])
+            monkeypatch.setattr('gui.time.sleep', lambda seconds: now.__setitem__(0, now[0]+seconds))
+            def tap(node):
+                events.append(node['text'])
+                return True
+            def extract(*args, **kwargs):
+                events.append('extract')
+                return detected if events.count('extract') == 2 else {'ok': True, '最终判断': ''}
             with patch("gui.get_app_uid", return_value=(True, "10123")), \
                  patch("gui.get_app_bitness", return_value=(True, "64位")), \
                  patch("gui.clear_logcat_buffer"), \
                  patch("gui.dismiss_safe_interrupting_dialog", wraps=dismiss_safe_interrupting_dialog) as dialogs, \
                  patch("adb_pusher.collect_device_ui_nodes", side_effect=screens), \
-                 patch("adb_pusher._tap_ui_node", return_value=True) as taps, \
+                 patch("adb_pusher._tap_ui_node", side_effect=tap) as taps, \
                  patch("gui.PackageRuntimeMonitor") as runtime, \
                  patch.object(app, "_automation_device_health_sync", return_value=MagicMock(ok=True, checks=[])), \
-                 patch.object(app, "_automation_run_command_sync"), \
-                 patch.object(app, "_automation_extract_logcat_fields", side_effect=[{"ok": True, "最终判断": ""}, detected]):
+                 patch.object(app, "_automation_run_command_sync", return_value=""), \
+                 patch.object(app, "_automation_extract_logcat_fields", side_effect=extract):
                 runtime.return_value.poll.return_value = {"ok": True}
                 result = app._automation_prepare_detection_sync()
-            assert result == detected
+            assert {k: v for k, v in result.items() if k != '_launch_detection_history'} == detected
+            assert '_launch_detection_history' not in detected
+            history = result['_launch_detection_history']
+            assert len(history) == 2 and all(row['attempt'] == 1 for row in history)
+            assert not history[0]['parameters']
+            assert history[1]['ad_units']['插屏聚合id'] == [detected['插屏聚合id']]
             assert dialogs.call_count == 2
             assert taps.call_args_list == [call(deny), call(guest)]
+            assert events == ["Don't allow", 'extract', 'Log in as guest', 'extract']
         finally:
             root.destroy()
 
@@ -2850,7 +3017,10 @@ class TestAutomationBatchActions:
     ):
         root = tk.Tk()
         try:
-            from gui import APKToolApp
+            from gui import (APKToolApp, build_push_config_cmd, build_zygote_build_cmd,
+                             build_open_app_cmd, build_force_stop_cmd)
+            from adb_pusher import _bound_device_serial
+            from tests.test_launch_recovery import details
 
             config_path = tmp_path / "config.json"
             config_path.write_text('{"data": [{}]}', encoding="utf-8")
@@ -2869,6 +3039,13 @@ class TestAutomationBatchActions:
                 app.automation_appid_var.set("up2-appid")
                 app.config_path_var.set(str(config_path))
                 app.work_dir_var.set(str(tmp_path))
+                device_bindings = []
+                def command(*args, **kwargs):
+                    device_bindings.append(_bound_device_serial.get())
+                    return ''
+                def explicit_launch(package, **options):
+                    device_bindings.append(_bound_device_serial.get())
+                    return {'ok': True, 'output': 'Status: ok'}
 
                 with patch("gui.get_app_uid", return_value=(True, "10123")), \
                      patch("gui.get_app_bitness", return_value=(True, "64位")), \
@@ -2880,7 +3057,9 @@ class TestAutomationBatchActions:
                          "_automation_device_health_sync",
                          return_value=MagicMock(ok=True, checks=[]),
                      ), \
-                     patch.object(app, "_automation_run_command_sync") as mock_command, \
+                     patch('gui.collect_launch_failure_diagnostics', return_value=details()) as diagnose, \
+                     patch('gui.launch_app_with_fallback', side_effect=explicit_launch) as launch, \
+                     patch.object(app, "_automation_run_command_sync", side_effect=command) as mock_command, \
                      patch.object(
                          app,
                          "_automation_extract_logcat_fields",
@@ -2898,12 +3077,27 @@ class TestAutomationBatchActions:
                     result = app._automation_prepare_detection_sync()
                     root.update()
 
-                assert result == detected
-                runtime_monitor.return_value.reset.assert_called_once_with()
-                # Push, build and initial launch plus one force-stop/relaunch.
-                assert mock_command.call_count == 5
+                assert {k: v for k, v in result.items() if k != '_launch_detection_history'} == detected
+                assert '_launch_detection_history' not in detected
+                history = result['_launch_detection_history']
+                assert [row['attempt'] for row in history] == [1, 2]
+                assert not history[0]['parameters']
+                assert history[1]['parameters']['最终判断'] == detected['最终判断']
+                runtime_monitor.return_value.reset.assert_called_once_with(
+                    launch_started_at=app._automation_launch_started_at)
+                # Recovery uses an explicit Activity, not another monkey call.
+                assert mock_command.call_args_list == [
+                    call(build_push_config_cmd(str(config_path)), cwd=None, timeout=45, respect_control=True),
+                    call(build_zygote_build_cmd(str(tmp_path)), cwd=str(tmp_path), timeout=180, respect_control=True),
+                    call(build_open_app_cmd('com.first.run.game'), cwd=None, timeout=20, respect_control=True),
+                    call(build_force_stop_cmd('com.first.run.game'), cwd=None, timeout=15, respect_control=True),
+                ]
+                launch.assert_called_once_with('com.first.run.game', timeout=15, explicit_only=True)
+                diagnose.assert_called_once()
+                assert device_bindings[-2:] == ['original-device', 'original-device']
+                assert [row['method'] for row in app._automation_launch_attempts] == ['monkey', 'explicit_activity']
                 output = app.automation_log_text.get("1.0", tk.END)
-                assert "自动重启复检" in output
+                assert "改用真实Activity启动复检" in output
         finally:
             root.destroy()
 
@@ -2975,7 +3169,7 @@ class TestAutomationBatchActions:
                 assert "com.auto2.game" not in output
                 assert "com.auto3.game" in output
                 assert "com.auto4.game" in output
-                assert "成功 2，包体闪退 0，启动失败 0，自动化失败 1" in output
+                assert "成功 2，包体闪退 0，启动失败 0，处理异常 1" in output
                 assert app.automation_batch_progress_var.get() == 3
                 assert "已完成 3/3（100%）" in app.automation_batch_progress_text_var.get()
                 assert "成功 2" in app.automation_batch_progress_text_var.get()
@@ -3328,7 +3522,7 @@ class TestAutomationBatchActions:
                 output = app.automation_log_text.get("1.0", tk.END)
                 assert "com.g99.continue1" in output
                 assert "com.g99.continue2" in output
-                assert "成功 1，包体闪退 0，启动失败 0，自动化失败 1" in output
+                assert "成功 1，包体闪退 0，启动失败 0，处理异常 1" in output
         finally:
             root.destroy()
 
@@ -3369,7 +3563,7 @@ class TestAutomationBatchActions:
 
                 output = app.automation_log_text.get("1.0", tk.END)
                 assert "包体闪退 1" in output
-                assert "自动化失败 0" in output
+                assert "处理异常 0" in output
         finally:
             root.destroy()
 
@@ -6146,7 +6340,35 @@ def test_batch_checkpoint_keeps_unstarted_task_after_first_finishes(tmp_path):
     assert [task["result"] for task in saved["tasks"]] == ["success", "pending"]
 
 
+def test_replay_foreground_reports_confirmed_activity_on_bound_device():
+    from adb_pusher import bound_adb_serial
+    from ad_replay import MAX_DEBUGGER_ACTIVITY
+    from foreground_state import probe_foreground_state
+    from gui import APKToolApp
+
+    app = object.__new__(APKToolApp)
+    app._automation_report_event = MagicMock()
+
+    def adb_response(command, **kwargs):
+        assert command[:3] == ['adb', '-s', 'test-device']
+        stdout = (f'mCurrentFocus=Window{{123 u0 com.example.app/{MAX_DEBUGGER_ACTIVITY}}}'
+                  if 'dumpsys' in command else '1234')
+        return MagicMock(returncode=0, stdout=stdout)
+
+    with (
+        patch('gui.get_adb_path', return_value='adb'),
+        patch('gui.probe_foreground_state', probe_foreground_state),
+        patch('gui.subprocess.run', side_effect=adb_response),
+    ):
+        with bound_adb_serial('test-device'):
+            result = app._automation_restore_replay_foreground_sync('com.example.app')
+
+    assert result == {'activity': MAX_DEBUGGER_ACTIVITY}
+    assert app._automation_report_event.call_args.kwargs['details']['activity'] == MAX_DEBUGGER_ACTIVITY
+
+
 def test_resume_checkpoint_includes_deferred_task_before_current_index(tmp_path):
+    from threading import Event
     from types import SimpleNamespace
     from automation_checkpoint import AutomationCheckpointStore, new_batch_checkpoint
     from gui import APKToolApp
@@ -6165,11 +6387,19 @@ def test_resume_checkpoint_includes_deferred_task_before_current_index(tmp_path)
     app._automation_checkpoint_store.mark_interrupted(checkpoint, "中断")
     app._automation_access_allowed = MagicMock(return_value=True)
     app._automation_running = False
+    app._automation_pause_event = Event()
+    app._automation_pause_event.set()
+    app._automation_stop_event = Event()
+    app._automation_stop_event.set()
     app._automation_refresh_checkpoint_ui = MagicMock()
     app._automation_set_status = MagicMock()
     app._automation_log = MagicMock()
     app._automation_checkpoint_item_id = lambda record: record["item_id"]
-    app._automation_start_batch_queue = MagicMock()
+    def start(*_args, **_kwargs):
+        assert app._automation_pause_event.is_set()
+        return True
+
+    app._automation_start_batch_queue = MagicMock(side_effect=start)
     app.automation_replay_timeout_var = MagicMock()
 
     app._automation_resume_checkpoint()
@@ -6179,6 +6409,7 @@ def test_resume_checkpoint_includes_deferred_task_before_current_index(tmp_path)
         "com.example.2", "com.example.0"
     ]
     assert call_args.kwargs["checkpoint_indices"] == [2, 0]
+    assert not app._automation_pause_event.is_set()
 
 
 def test_untriggered_replay_goes_to_review_without_failure_comment():
@@ -6481,3 +6712,31 @@ def test_reset_two_background_download_rows_clears_watch_and_requeues_both():
                    for row in app.precheck_task_tree.get_children())
     finally:
         root.destroy()
+
+
+def test_device_selector_defaults_to_pixel_and_accepts_an_emulator():
+    from device_selection import parse_devices, selected_serial, select_serial
+    from gui import APKToolApp
+    previous = selected_serial()
+    root = tk.Tk()
+    app = None
+    try:
+        app = APKToolApp(root)
+        rows = parse_devices('List of devices attached\n'
+                             'pixel device model:Pixel_5\n'
+                             'emulator-5580 device model:Android_SDK\n')
+        app._apply_device_choices(rows)
+        assert app._device_choice == 'pixel'
+        assert str(app._device_combo.cget('state')) == 'readonly'
+        assert len(app._device_combo.cget('values')) == 2
+        app._device_var.set(rows[1]['label'])
+        app._on_device_selected()
+        assert app._device_choice == 'emulator-5580'
+        assert app._cached_uid is None
+        assert app._settings['selected_adb_serial'] == 'emulator-5580'
+    finally:
+        if app is not None:
+            app._on_close()
+        else:
+            root.destroy()
+        select_serial(previous)

@@ -2,6 +2,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+import requests
 import cp_candidate_assignment
 
 from cp_candidate_assignment import (
@@ -331,6 +332,33 @@ def test_assign_candidate_submits_assign_only_and_verifies_readback():
         "assign": "rain",
         "user_name": "rain",
     }
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_assign_candidate_reports_backend_error_without_credentials(status):
+    session = Mock()
+    backend_response = requests.Response()
+    backend_response.status_code = status
+    backend_response.url = "http://example.test/s10_package_info"
+    backend_response.headers["X-Request-Id"] = "cp-request-123"
+    backend_response._content = json.dumps({"code": 9999, "data": "token不存在 secret-session"}).encode()
+    session.post.return_value = backend_response
+
+    with pytest.raises(RuntimeError) as error:
+        assign_cp_candidate(
+            "com.demo.game",
+            api_url="http://example.test/cp_adapt/list",
+            x_token="secret-session",
+            token="fixed-token",
+            session=session,
+        )
+
+    message = str(error.value)
+    assert "业务码 9999" in message
+    assert "token不存在" in message
+    assert "请求 ID cp-request-123" in message
+    assert "secret-session" not in message
+    session.post.assert_called_once()
 
 
 def test_assign_candidate_rejects_unconfirmed_readback():

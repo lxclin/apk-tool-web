@@ -2,6 +2,18 @@ from datetime import date
 import json
 from pathlib import Path
 
+
+def test_detector_report_incomplete_has_review_text_and_never_business_failure():
+    from automation_timing import DETECTION_REVIEW_CODES
+    from auto_asana.main import _AUTOMATION_CODE_STATUSES
+    code='DETECTION_REPORT_INCOMPLETE'
+    assert code in DETECTION_REVIEW_CODES
+    assert _AUTOMATION_CODE_STATUSES[code]=='参数提取异常'
+    result=classify_task_comments('com.demo',[DailyComment(
+        f'【APK Tool 自动化适配：{code}】\n检测器本轮未输出最终判断（动态检测未完成），需复检；不要据此判定聚合类型')])
+    assert result['aggregation_state']=='review'
+    assert result['aggregation_reason']=='检测器未输出完整报告，需重新检测'
+
 import pytest
 
 from daily_summary import DailyComment, classify_task_comments, render_daily_summary

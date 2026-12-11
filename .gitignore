@@ -75,3 +75,10 @@ outputs/
 
 # Local APK downloads (business artifacts, large binaries)
 downloads/
+
+# APK exports and local signing material
+exports/
+*.apk
+*.apks
+*.xapk
+*.keystore

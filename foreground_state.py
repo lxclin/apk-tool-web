@@ -3,9 +3,11 @@ import re
 import subprocess
 import time
 from permission_recovery import CONTROLLERS
+from automation_errors import specific_review_status
+from automation_timing import operation_timeout
 
 REVIEW_CODE = 'APP_FOREGROUND_NOT_CONFIRMED'
-REVIEW_STATUS = '自动化检测异常'
+REVIEW_STATUS = '页面检查原因未记录'
 COMPONENT = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)/([A-Za-z0-9_.$]+)')
 
 
@@ -164,7 +166,10 @@ def probe_foreground_state(adb, package, *, runner=subprocess.run, sleep=time.sl
     if not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+', package):
         return {'confirmed': False, 'status': 'invalid_package', 'samples': []}
     started = monotonic()
-    deadline = started + 8
+    try:
+        deadline = started + operation_timeout(8)
+    except subprocess.TimeoutExpired:
+        return {'confirmed': False, 'status': 'focus_unavailable', 'samples': []}
     def run(args):
         if stop_event is not None and stop_event.is_set():
             raise ValueError('cancelled')
@@ -236,7 +241,8 @@ def foreground_review_message(check):
         actual = sample.get('package', '未知')
         activity = sample.get('activity', '')
         details.append(f"{actual}{('/' + activity) if activity else ''}（{sample.get('source', '未知来源')}）")
-    return f"自动化检测异常：{reason}，需人工检查" + ('\n前台记录：' + ' → '.join(details) if details else '')
+    status = specific_review_status(REVIEW_CODE, fields={'_foreground_review_required': check})
+    return f"{status}：{reason}，需人工检查" + ('\n前台记录：' + ' → '.join(details) if details else '')
 
 
 def apply_foreground_review(detection, check):

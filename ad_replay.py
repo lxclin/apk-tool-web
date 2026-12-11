@@ -10,9 +10,11 @@ from __future__ import annotations
 import re
 import json
 from max_log_events import parse_max_log_event, parse_unity_max_event
+from max_replay_diagnostics import MAX_DEBUGGER_ACTIVITY, MaxReplayDiagnostics, max_load_diagnostic_lines
 from mediation_events import parse_mediation_event, EVENT_TAG
 from replay_callbacks import parse_unified_callback
-from replay_reporting import replay_timing_lines, prior_display_lines, replay_progress_lines
+from replay_reporting import (replay_timing_lines, prior_display_lines, replay_progress_lines,
+                              sdk_failure_message, replay_failure_detail)
 from replay_activity import (ReplayActivityEvidence, OwnedReplayActivityEvidence,
                              main_process_pid, CODE as ACTIVITY_UNAVAILABLE)
 from replay_configuration import ReplayConfiguration, CODE as CONFIGURATION_CHANGED
@@ -28,7 +30,7 @@ import queue
 import subprocess
 import threading
 import time
-from replay_rotation_policy import current_budget, BUDGET_REVIEW, REVIEW_CODES
+from replay_rotation_policy import current_budget, BUDGET_REVIEW, REVIEW_CODES, minimum_start_budget
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Pattern
 
@@ -59,6 +61,7 @@ REWARDED_ENTRY_MAX_CHECKS = 3
 FOREGROUND_WATCH_FIRST_CHECK_SECONDS = 30
 FOREGROUND_WATCH_INTERVAL_SECONDS = 20
 FOREGROUND_WATCH_MAX_CHECKS = 3
+MAX_DEBUGGER_BLOCKED = 'REPLAY_MAX_DEBUGGER_BLOCKED'
 
 INTERSTITIAL = "interstitial"
 REWARDED = "rewarded"
@@ -164,6 +167,7 @@ class AdTypeReplayState:
     last_failure_platform: str = ''
     last_request_status: str = ''
     load_timeout_source: str = ''
+    load_callback_diagnosis: str = ''
 
     def as_dict(self) -> dict:
         return {
@@ -182,6 +186,7 @@ class AdTypeReplayState:
             "last_failure_platform": self.last_failure_platform,
             "last_request_status": self.last_request_status,
             "load_timeout_source": self.load_timeout_source,
+            "load_callback_diagnosis": self.load_callback_diagnosis,
         }
 
 
@@ -279,6 +284,7 @@ class AdReplayEvaluator:
         if not expectation.required_types:
             raise ValueError("至少需要一个插屏或激励视频聚合 ID")
         self.expectation = expectation
+        self.max_load_diagnostics = MaxReplayDiagnostics(expectation)
         self.states = {
             INTERSTITIAL: AdTypeReplayState(
                 required=bool(expectation.interstitial_ids),
@@ -335,6 +341,7 @@ class AdReplayEvaluator:
         """Consume one line and return True once either success route completes."""
         if not line:
             return self.complete
+        load_callback_diagnosis = self.max_load_diagnostics.feed(line)
         self.live_log_diagnostics['lines_received'] += 1
         structured = parse_mediation_event(line)
         if structured is not None:
@@ -402,11 +409,11 @@ class AdReplayEvaluator:
         )
         if matches_expected_ad:
             self.live_log_diagnostics['matched_target_events'] += 1
-            if status == 'display_success' and not inference_only:
-                self.live_log_diagnostics['display_events'] += 1
             state = self.states[ad_type]
             if structured is not None and not inference_only and ('zgsdk.mediationevent' in line.casefold() or callback):
                 state.last_request_status = status
+                if status in {'load_start', 'load_success', 'load_failed', 'display_start', 'display_success'}:
+                    state.load_callback_diagnosis = load_callback_diagnosis or ''
             now = time.monotonic()
             if status == 'load_start' or (state.request_started_at is None and status == 'sdk_request_observed'):
                 state.request_started_at = now
@@ -417,10 +424,10 @@ class AdReplayEvaluator:
                 if structured is not None and not inference_only and 'zgsdk.mediationevent' in line.casefold():
                     state.last_failure_code = str(structured.get('errorCode', ''))
                     state.last_failure_platform = replay_platform_log_token(structured.get('platform'))
-                    failure_message = str(structured.get('errorMessage') or '').strip().casefold().rstrip('.')
-                    state.last_failure_reason = ('Internal error.' if state.last_failure_platform == 'admob'
-                        and state.last_failure_code == '0' and failure_message == 'internal error'
-                        else 'No fill.' if state.last_failure_platform == 'admob' and state.last_failure_code == '3' else '')
+                    failure_message = sdk_failure_message(structured.get('errorMessage'))
+                    state.last_failure_reason = failure_message or (
+                        'No fill.' if state.last_failure_platform == 'admob'
+                        and state.last_failure_code == '3' else '')
             if (structured is not None and status == 'load_failed'
                     and replay_platform_log_token(structured.get('platform')) == 'admob'
                     and 'no ads meet ecpm floor' in str(structured.get('errorMessage', '')).casefold()):
@@ -573,6 +580,10 @@ class AdReplayEvaluator:
             ))
         if is_display:
             state = self.states[ad_type]
+            # Multiple callbacks can describe the same display. Count the
+            # first accepted proof for each configured format.
+            if not state.displayed:
+                self.live_log_diagnostics['display_events'] += 1
             if state.request_started_at is not None and state.display_after_request_seconds is None:
                 state.display_after_request_seconds = round(time.monotonic() - state.request_started_at, 3)
             state.displayed = True
@@ -607,6 +618,13 @@ class AdReplayEvaluator:
                 if untriggered else
                 "回放监听超时，未确认" + "、".join(missing) + "广告展示"
             )
+            callback_timeouts = [
+                '插屏' if item == INTERSTITIAL else '激励视频'
+                for item in self.expectation.required_types
+                if not self.states[item].displayed and self.states[item].load_callback_diagnosis
+            ]
+            if callback_timeouts:
+                message += '。' + '、'.join(callback_timeouts) + ' MAX SDK 已加载，回放插件等待加载成功回调超时'
         else:
             code = "REPLAY_PENDING"
             message = "正在等待广告展示"
@@ -623,6 +641,10 @@ class AdReplayEvaluator:
         }
         if getattr(self, 'close_service_diagnostics', None):
             result['close_service_diagnostics'] = self.close_service_diagnostics
+        if self.max_load_diagnostics.rows:
+            result['max_load_diagnostics'] = self.max_load_diagnostics.snapshot()
+        if self.max_load_diagnostics.scheduler_blocks:
+            result['max_scheduler_blocks'] = [dict(row) for row in self.max_load_diagnostics.scheduler_blocks.values()]
         if self.invocation_failure and not self.complete:
             result.update(
                 ok=False, code=self.invocation_failure["code"],
@@ -767,8 +789,8 @@ def accept_single_format_replay(result: dict) -> dict:
             "未观察到请求" if state.get("request_observed") is False
             else "未确认展示"
         )
-        if state.get('last_failure_reason'):
-            outcome = '加载失败（' + str(state['last_failure_reason']) + '），未确认展示'
+        if detail := replay_failure_detail(state):
+            outcome = detail + '，未确认展示'
         details.append(f"{names[ad_type]}{outcome}")
     return dict(
         result,
@@ -850,7 +872,9 @@ def build_replay_failure_comment(package_name: str, result: dict) -> str:
             lines.append(f"{label}：未观察到目标广告请求，待触发验证")
         else:
             lines.append(f"{label}：未检测到真实展示")
-            if state.get('last_failure_code') is not None and state.get('last_failure_platform'):
+            if state.get('load_callback_diagnosis') and (detail := replay_failure_detail(state)):
+                lines.append(f"最近一次失败：{detail}")
+            elif state.get('last_failure_code') is not None and state.get('last_failure_platform'):
                 reason = state.get('last_failure_reason') or state.get('last_failure_status') or '原因未提供'
                 lines.append(f"最近一次失败：{state['last_failure_platform']} code={state['last_failure_code']}，{reason}")
             if state.get('errors'):
@@ -867,6 +891,7 @@ def build_replay_failure_comment(package_name: str, result: dict) -> str:
         summary = str(runtime.get("summary") or "").strip()
         if summary:
             lines.extend(["注入兼容警告（已继续监听）：", summary])
+    lines.extend(max_load_diagnostic_lines(result.get('max_load_diagnostics'), result.get('max_scheduler_blocks')))
     return "\n".join(lines)
 
 
@@ -941,7 +966,7 @@ def run_ad_replay_check(
     if stop_event is not None and stop_event.is_set():
         return dict(evaluator.result(), ok=False, code='REPLAY_CANCELLED', message='用户已停止广告回放')
     shared_budget = current_budget()
-    if shared_budget is not None and shared_budget.remaining < MIN_REPLAY_TIMEOUT_SECONDS:
+    if shared_budget is not None and shared_budget.remaining < minimum_start_budget():
         result = evaluator.result(timed_out=True)
         return dict(result, ok=False, code=BUDGET_REVIEW, message='本次回放剩余预算不足，保留参数待验证', replay_not_started=True)
     module_evidence = AdmobModuleEvidence()
@@ -953,6 +978,20 @@ def run_ad_replay_check(
         auto_recover_anr=True,
         on_event=on_progress,
     )
+
+    def checked_success(result):
+        # Display callbacks already queued before a crash must not turn the
+        # run into success after the periodic runtime check has finished.
+        runtime = runtime_monitor.poll()
+        if not runtime.get('ok', True):
+            result = dict(result, ok=False,
+                          code=runtime.get('code', 'APP_EXITED_DURING_AUTOMATION'),
+                          message=runtime.get('message', '应用在广告回放过程中异常退出'),
+                          runtime=runtime)
+            return _replay_launch_diagnostics(result, package_name, launch_started_at,
+                                             launch_attempts, stop_event, shared_budget)
+        return result
+
     stop_event = stop_event or threading.Event()
     from device_operation_audit import operation_context, run_audited
     with operation_context('ad_replay.verify', '聚合回放准备：停止上一进程'):
@@ -1001,7 +1040,7 @@ def run_ad_replay_check(
             }, package_name, launch_started_at, launch_attempts, stop_event, shared_budget)
         # force-stop and the launch command must not consume the process
         # monitor's startup allowance or the replay timeout.
-        runtime_monitor.reset()
+        runtime_monitor.reset(launch_started_at=launch_started_at)
         started = time.monotonic()
         progress_guard = SingleFormatProgressGuard(expectation, launch_started_at,
             clock=time.monotonic, wall_clock=time.time)
@@ -1031,6 +1070,8 @@ def run_ad_replay_check(
         last_rewarded_entry_check = -REWARDED_ENTRY_RECHECK_SECONDS
         foreground_checks = 0
         last_foreground_check = -FOREGROUND_WATCH_INTERVAL_SECONDS
+        debugger_checks = 0
+        debugger_announced = False
         aggregation_change_grace_seconds = max(
             0,
             min(int(aggregation_change_grace_seconds), timeout_seconds),
@@ -1082,6 +1123,7 @@ def run_ad_replay_check(
                             dialog_result.get("message")
                             or "已自动关闭通知权限弹窗"
                         )
+            debugger_confirmed = False
             if (
                 restore_foreground_focus is not None
                 and not evaluator.complete
@@ -1097,6 +1139,14 @@ def run_ad_replay_check(
                     focus_result = dict(restore_foreground_focus() or {})
                 except Exception as exc:
                     focus_result = {"message": f"前台恢复检查失败：{exc}"}
+                if expectation.platform_log_token == 'max' and focus_result.get('activity') == MAX_DEBUGGER_ACTIVITY:
+                    debugger_checks += 1
+                    debugger_confirmed = debugger_checks >= 2
+                    if not debugger_announced and on_progress:
+                        debugger_announced = True
+                        on_progress('MAX 调试页占用前台，请退出调试页回到应用后继续验证')
+                else:
+                    debugger_checks = 0
                 if focus_result.get("message") and on_progress:
                     on_progress(str(focus_result["message"]))
             if elapsed - last_runtime_check >= 1.0:
@@ -1201,7 +1251,7 @@ def run_ad_replay_check(
                         elapsed_seconds=time.monotonic() - started
                     )
                     if aggregation_change_detector is None:
-                        return completed
+                        return checked_success(completed)
                     deferred_success = completed
                 init_recovery.observe(clean, evaluator)
                 if evaluator.invocation_failure and not evaluator.complete:
@@ -1230,6 +1280,11 @@ def run_ad_replay_check(
                         if on_progress:
                             on_progress(message)
                         return result
+
+            if (on_progress and not debugger_announced and not evaluator.complete
+                    and evaluator.max_load_diagnostics.scheduler_blocks):
+                debugger_announced = True
+                on_progress('日志记录到 MAX 调试页阻挡广告触发，请确认已回到应用页面')
 
             if (evaluator.invocation_failure and not evaluator.complete
                     and not init_recovery.waiting(evaluator)):
@@ -1341,7 +1396,24 @@ def run_ad_replay_check(
                 deferred_success is not None
                 and elapsed >= aggregation_change_grace_seconds
             ):
-                return deferred_success
+                return checked_success(deferred_success)
+            if (
+                not stop_event.is_set()
+                and line_queue.empty()
+                and not evaluator.invocation_failure
+                and not evaluator.has_in_flight_attempt
+                and not any(evaluator.states[kind].displayed for kind in expectation.required_types)
+            ):
+                debugger_pid = evaluator.max_load_diagnostics.debugger_block_candidate()
+                if debugger_confirmed or (
+                        debugger_pid and main_process_pid(get_adb_path(), package_name) == debugger_pid
+                        and line_queue.empty()):
+                    result = evaluator.result(elapsed_seconds=elapsed)
+                    result.update(ok=False, code=MAX_DEBUGGER_BLOCKED,
+                                  message='MAX 调试页持续阻挡广告调度，已结束本轮回放。退出调试页后可重新验证')
+                    if on_progress:
+                        on_progress(result['message'])
+                    return result
             terminal_failure_settled = evaluator.terminal_failure_settled
             if init_recovery.waiting(evaluator):
                 terminal_failure_settled = False
@@ -1371,6 +1443,9 @@ def run_ad_replay_check(
                     "目标广告位明确加载或展示失败，观察后未重试，提前结束本轮"
                 )
                 result["early_terminal_failure"] = True
+                if any(configuration.delays.values()):
+                    result = configuration.with_startup_timing(result,
+                        main_process_pid(get_adb_path(), package_name))
                 result = attach_admob_module_attribution(result, module_evidence, expectation)
                 if on_progress:
                     on_progress(result["message"])
@@ -1401,7 +1476,7 @@ def run_ad_replay_check(
                             result['message'] += '；已结束本轮有界观察，另一类仍需人工触发验证'
                             if on_progress:
                                 on_progress(result['message'])
-                            return result
+                            return checked_success(result)
                         result = attach_admob_module_attribution(result, module_evidence, expectation)
             if elapsed >= timeout_seconds:
                 if (
@@ -1419,6 +1494,9 @@ def run_ad_replay_check(
                 # above, so a timeout now reflects processed current logs, not
                 # stale pipe backlog.
                 result = evaluator.result(timed_out=True, elapsed_seconds=elapsed)
+                if any(configuration.delays.values()):
+                    result = configuration.with_startup_timing(result,
+                        main_process_pid(get_adb_path(), package_name))
                 if configuration.requests and result.get('code') in {'REPLAY_NOT_TRIGGERED', 'REPLAY_TIMEOUT'}:
                     result = configuration.mismatch(result, main_process_pid(get_adb_path(), package_name))
                 injection_warnings = getattr(

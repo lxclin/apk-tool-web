@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 from adb_pusher import parse_autodetector_fields
 from automation_adaptation import detect_aggregation_with_one_retry
+from automation_timing import ElapsedBudget, operation_timeout
 
 
 def pending():
@@ -40,7 +41,7 @@ def test_no_complete_report_stops_with_original_issue_after_bounded_reads():
     result = run(reader)
     assert not result['ok']
     assert result['code'] == 'AGGREGATION_RESULT_INCOMPLETE'
-    assert 1 <= reader.call_count <= 10
+    assert 1 <= reader.call_count <= 11
 
 
 def test_candidate_without_complete_footer_cannot_be_promoted():
@@ -125,3 +126,131 @@ def test_gui_final_read_uses_current_uid_archive_and_skips_device_supplements(mo
     assert options['include_device_supplements'] is False
     assert options['attempts'] == 1
     assert options['timeout_seconds'] == 4
+
+
+def test_complete_footer_is_preserved_when_runtime_check_crosses_window():
+    now = [0.]
+    reads = Mock(return_value=complete())
+    checks = [0]
+    def runtime():
+        checks[0] += 1
+        if reads.called:
+            now[0] += 24
+        return {'ok': True}
+    result = run(reads, clock=lambda: now[0], wall_clock=lambda: now[0], runtime_check=runtime)
+    assert result['ok'] and result['fields']['_late_detection_recovered']
+    assert reads.call_count == 1
+
+
+def test_final_boundary_read_recovers_footer_that_arrived_during_last_sleep():
+    reads = Mock(side_effect=[pending()] * 10 + [complete()])
+    result = run(reads)
+    assert result['ok'] and reads.call_count == 11
+
+
+def stalled(phase='smart_log_analysis', **fields):
+    return {'ok': True, '_autodetector_report_complete': False, '_detector_pid': '123',
+            '_detector_progress': {'phase': phase, 'pid': '123'}, **fields}
+
+
+@pytest.mark.parametrize('remaining, expected_window', [(3, 3), (22, 4)])
+def test_stalled_detector_final_reads_stay_in_current_phase_budget(remaining, expected_window):
+    now = [0.0]
+    clock = lambda: now[0]
+    phase = ElapsedBudget(90, clock=clock, wall_clock=clock)
+    now[0] = 90 - remaining
+    started = now[0]
+    read_times = []
+    supplement = Mock()
+
+    def read():
+        read_times.append(now[0] - started)
+        assert 0 < operation_timeout(30) <= min(4, 90 - now[0])
+        return stalled()
+
+    result = detect_aggregation_with_one_retry('com.example', Mock(),
+        first_fields=stalled(_detector_short_settle=True, _device_supplements_deferred=True),
+        final_extract_fields=read, final_supplement_fields=supplement, initial_phase_budget=phase,
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), clock=clock, wall_clock=clock)
+    assert result['code'] == 'DETECTION_REPORT_INCOMPLETE'
+    assert read_times == [0, 2] and now[0] - started == expected_window
+    supplement.assert_not_called()
+
+
+def test_fresh_detector_progress_extends_short_settle_and_accepts_footer():
+    now = [0.0]
+    clock = lambda: now[0]
+    phase = ElapsedBudget(90, clock=clock, wall_clock=clock)
+    now[0] = 70
+    reader = Mock(side_effect=[stalled('runtime_detection')] * 3 + [complete()])
+    result = detect_aggregation_with_one_retry('com.example', Mock(),
+        first_fields=stalled(_detector_short_settle=True), final_extract_fields=reader,
+        initial_phase_budget=phase, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        clock=clock, wall_clock=clock)
+    assert now[0] == 76 and result['ok'] and result['fields']['_late_detection_recovered']
+
+
+@pytest.mark.parametrize('same_pid', [True, False])
+def test_complete_footer_at_deadline_gets_bounded_supplements_for_same_process(same_pid):
+    now = [0.0]
+    clock = lambda: now[0]
+    phase = ElapsedBudget(90, clock=clock, wall_clock=clock)
+    now[0] = 90
+    initial = dict(complete(), _device_supplements_deferred=True, _detector_pid='123')
+    def read():
+        assert 10 < operation_timeout(30) <= 12
+        return dict(complete(), _detector_pid='123' if same_pid else '456')
+
+    supplement = Mock(side_effect=read)
+    result = detect_aggregation_with_one_retry('com.example', Mock(),
+        first_fields=initial,
+        final_supplement_fields=supplement, initial_phase_budget=phase, clock=clock, wall_clock=clock)
+    assert result['ok'] is same_pid
+    assert result['fields']['插屏聚合id'] == complete()['插屏聚合id']
+    if not same_pid:
+        assert result['code'] == 'DETECTION_SUPPLEMENT_FAILED'
+        assert '同一进程' in result['message']
+    supplement.assert_called_once()
+
+
+def test_retry_switches_to_log_only_and_complete_footer_gets_a_separate_supplement_budget():
+    now = [0.0]
+    clock = lambda: now[0]
+    calls = []
+
+    def read(label, value, budget):
+        calls.append((label, now[0]))
+        assert 0 < operation_timeout(30) <= budget
+        return value
+
+    result = detect_aggregation_with_one_retry('com.example',
+        lambda: read('regular', stalled(), 20 - now[0] - 12),
+        first_fields={'ok': True, '最终判断': ''}, restart_app=lambda _: (True, 'restarted'),
+        final_extract_fields=lambda: read('log_only', dict(complete(), _device_supplements_deferred=True)
+            if now[0] >= 15 else stalled(), 4),
+        final_supplement_fields=lambda: read('supplement', complete(), 12),
+        initial_phase_budget=ElapsedBudget(90, clock=clock, wall_clock=clock),
+        wait_seconds=20, grace_seconds=0, poll_seconds=5,
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), clock=clock, wall_clock=clock)
+    assert result['ok'] and result['attempts'] == 2
+    assert calls == [('regular', 0), ('regular', 5), ('log_only', 10), ('log_only', 15), ('supplement', 15)]
+
+
+@pytest.mark.parametrize('failure', ['stop', 'crash', 'offline', 'truncated'])
+def test_boundary_read_still_requires_complete_current_report_and_live_process(failure):
+    stop = Event(); reads = [0]
+    def read():
+        reads[0] += 1
+        if reads[0] <= 10:
+            return pending()
+        if failure == 'stop':
+            stop.set()
+        if failure == 'offline':
+            return {'ok': False, '_runtime_code': 'ADB_OFFLINE', 'error': 'offline'}
+        return pending() if failure == 'truncated' else complete()
+    runtime = lambda: {'ok': False, 'code': 'APP_CRASHED'} if failure == 'crash' and reads[0] > 10 else {'ok': True}
+    result = run(read, stop_event=stop, runtime_check=runtime)
+    expected = {'stop': 'AUTOMATION_STOPPED', 'crash': 'APP_CRASHED',
+                'offline': 'ADB_OFFLINE', 'truncated': 'AGGREGATION_RESULT_INCOMPLETE'}
+    assert not result['ok'] and result['code'] == expected[failure]
+    assert reads[0] == 11

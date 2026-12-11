@@ -12,6 +12,8 @@ import re
 import statistics
 import time
 
+from recognition_rules import AUTODETECTOR_ROUND_START
+
 ROOT = Path(__file__).resolve().parent
 ID_FIELDS = ('插屏聚合id', '激励视频聚合id')
 
@@ -61,7 +63,7 @@ def snapshot(fields, assess):
 def sdk_anchors(lines):
     """Independent raw SDK checks, not detector verdicts or accuracy labels."""
     start = next((i for i in range(len(lines)-1, -1, -1)
-                  if re.search(r'ZGSDK\.AutoDetector:\s*开始聚合平台检测', lines[i])), None)
+                  if AUTODETECTOR_ROUND_START.search(lines[i])), None)
     if start is None:
         return {'max_provider': False, 'displayed_units': {}, 'line_numbers': []}
     pid = re.search(r'\s(\d+)\s+\d+\s+[VDIWEF]\s', lines[start])

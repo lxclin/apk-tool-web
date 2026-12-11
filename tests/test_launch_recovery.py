@@ -76,7 +76,7 @@ def test_precheck_blocker_status_survives_asana_refresh():
     from auto_asana.main import classify_precheck_workflow_stages
     comment = {'resource_subtype':'comment_added','text':'【APK Tool 页面预检：APP_FOREGROUND_NOT_CONFIRMED】\n启动检查时显示Google Play，需人工检查'}
     restored = classify_precheck_workflow_stages([comment])
-    assert restored.workflow_status == '自动化检测异常'
+    assert restored.workflow_status == '启动后停留Google Play'
 
 
 @pytest.mark.parametrize('focus,reason,text', [

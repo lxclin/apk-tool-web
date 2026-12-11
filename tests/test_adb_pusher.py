@@ -39,6 +39,53 @@ def test_rewarded_entry_skips_unlabelled_and_purchase_screens():
 class TestClashVPNPrerequisite:
     CONNECTED = "Current Networks:\n  NetworkAgentInfo{ ni{VPN CONNECTED extra: VPN} nc{[ Transports: VPN OwnerUid: 1002 ]}}\nNetwork Requests:\n"
 
+    def test_transient_device_loss_recovers_on_the_bound_device(self):
+        from adb_pusher import bound_adb_serial, ensure_clash_vpn_connected
+        with bound_adb_serial('original'), \
+             patch('adb_pusher.get_connected_device_profile', side_effect=[
+                 {'connected': False, 'connection_state': 'offline'},
+                 {'connected': True, 'serial': 'original'}]) as profile, \
+             patch('adb_pusher.time.sleep'), \
+             patch('adb_pusher.get_app_uid', return_value=(True, '1002')), \
+             patch('adb_pusher._run_adb', return_value=subprocess.CompletedProcess([], 0, self.CONNECTED, '')):
+            assert ensure_clash_vpn_connected()['ok']
+            assert profile.call_count == 2
+
+    def test_recovery_refuses_a_different_device(self):
+        from adb_pusher import bound_adb_serial, ensure_clash_vpn_connected
+        with bound_adb_serial('original'), \
+             patch('adb_pusher.get_connected_device_profile', side_effect=[
+                 {'connected': False, 'connection_state': 'missing'},
+                 {'connected': True, 'serial': 'different'}]), \
+             patch('adb_pusher.time.sleep'), \
+             patch('adb_pusher.get_app_uid') as lookup:
+            assert ensure_clash_vpn_connected()['code'] == 'CLASH_VPN_DEVICE_UNAVAILABLE'
+            lookup.assert_not_called()
+
+    def test_device_recovery_wait_can_be_cancelled(self):
+        from threading import Event
+        from unittest.mock import Mock
+        from adb_pusher import ensure_clash_vpn_connected
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = True
+        with patch('adb_pusher.get_connected_device_profile', return_value={
+                'connected': False, 'connection_state': 'timeout'}) as profile:
+            assert ensure_clash_vpn_connected(stop_event=stop)['code'] == 'AUTOMATION_STOPPED'
+            assert profile.call_count == 1
+
+    @pytest.mark.parametrize('state', ['unauthorized', 'multiple', 'changed'])
+    def test_device_selection_errors_do_not_retry_or_start_vpn(self, state):
+        from adb_pusher import ensure_clash_vpn_connected
+        with patch('adb_pusher.get_connected_device_profile', return_value={
+                'connected': False, 'connection_state': state}) as profile, \
+             patch('adb_pusher.time.sleep') as sleep, \
+             patch('adb_pusher.get_app_uid') as lookup:
+            assert ensure_clash_vpn_connected()['code'] == 'CLASH_VPN_DEVICE_UNAVAILABLE'
+            profile.assert_called_once()
+            sleep.assert_not_called()
+            lookup.assert_not_called()
+
     def test_parser_ignores_history_requests_and_disconnected_networks(self):
         from adb_pusher import connected_vpn_owner_uids
         assert connected_vpn_owner_uids(self.CONNECTED) == {1002}
@@ -1646,11 +1693,14 @@ class TestAppLaunchPrecheck:
 
         command_result = MagicMock(returncode=0, stdout="Events injected: 1", stderr="")
         crash_log = """
-        E AndroidRuntime: FATAL EXCEPTION: main
-        E AndroidRuntime: Process: com.example.game, PID: 4321
+        1793850000.600 4321 4321 E AndroidRuntime: FATAL EXCEPTION: main
+        1793850000.600 4321 4321 E AndroidRuntime: Process: com.example.game, PID: 4321
         """
         with patch("adb_pusher.is_package_installed", return_value=True), \
-             patch("adb_pusher._run_adb", return_value=command_result), \
+             patch("adb_pusher._run_adb", side_effect=lambda args, **kw:
+                   MagicMock(returncode=0, stdout='1793850000.500', stderr='')
+                   if 'date' in args else command_result), \
+             patch("adb_pusher.time.time", return_value=1793850000.5), \
              patch(
                  "adb_pusher._is_app_process_running",
                  side_effect=[True, False, False],
@@ -1853,10 +1903,14 @@ class TestPackageRuntimeMonitor:
         from adb_pusher import PackageRuntimeMonitor
 
         crash_log = """
-        E AndroidRuntime: FATAL EXCEPTION: main
-        E AndroidRuntime: Process: com.example.game, PID: 1234
+        1793850000.600 1234 1234 E AndroidRuntime: FATAL EXCEPTION: main
+        1793850000.600 1234 1234 E AndroidRuntime: Process: com.example.game, PID: 1234
         """
         with patch("adb_pusher._is_app_process_running", return_value=False), \
+             patch("adb_pusher.PackageRuntimeMonitor._poll_anr", return_value=None), \
+             patch("adb_pusher.time.time", return_value=1793850000.5), \
+             patch("adb_pusher._run_adb", return_value=MagicMock(
+                 returncode=0, stdout='1793850000.500', stderr='')), \
              patch("adb_pusher._read_crash_logcat", return_value=crash_log):
             result = PackageRuntimeMonitor("com.example.game").poll()
 
@@ -2289,7 +2343,7 @@ class TestBuildBackendUrl:
             "com.demo.game",
         )
 
-        prefix = "http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt?"
+        prefix = "https://adaptation.example.test/#/CpAdaptManage/CpAdapt?"
         assert url.startswith(prefix)
 
         params = parse_qs(url.removeprefix(prefix))
@@ -2312,7 +2366,7 @@ class TestBuildBackendUrl:
             "com.demo.game",
         )
 
-        prefix = "http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt?"
+        prefix = "https://adaptation.example.test/#/CpAdaptManage/CpAdapt?"
         params = parse_qs(url.removeprefix(prefix))
         assert params["af_key"] == ["af-key-123"]
 
@@ -2344,7 +2398,7 @@ class TestBuildBackendUrl:
             "com.demo.game",
         )
 
-        prefix = "http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt?"
+        prefix = "https://adaptation.example.test/#/CpAdaptManage/CpAdapt?"
         params = parse_qs(url.removeprefix(prefix))
         assert params["af_key"] == ["appsflyer-key-123"]
 
@@ -2361,7 +2415,7 @@ class TestBuildBackendUrl:
             "com.demo.game",
         )
 
-        prefix = "http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt?"
+        prefix = "https://adaptation.example.test/#/CpAdaptManage/CpAdapt?"
         params = parse_qs(url.removeprefix(prefix))
         assert params["aggr_chaping_id"] == ["first_inter"]
         assert params["aggr_jilishipin_id"] == ["first_reward"]
@@ -2446,7 +2500,7 @@ class TestParseFillUrl:
         from adb_pusher import parse_fill_url
 
         data = parse_fill_url(
-            "http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt"
+            "https://adaptation.example.test/#/CpAdaptManage/CpAdapt"
             "?change=1&package_name=com.demo.game&aggr_platform=admob"
         )
 

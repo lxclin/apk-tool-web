@@ -165,6 +165,40 @@ def test_real_empty_with_no_environment_evidence_keeps_business_rule():
     assert '1000w' in non_game_empty_backend_note(f)
 
 
+def scheduler_failure_round(pid, *, recovery=()):
+    return [
+        line('ZGSDK.AutoDetector: 开始聚合平台检测...', 1, pid=pid),
+        line('ZGSDK.scheduledAds: startTask', 2, pid=pid),
+        line('ZGSDK.scheduledAds: startShowAd', 33, pid=pid),
+        line('ZGSDK.scheduledAds: start task failed: adMediation = null', 33,
+             pid=pid, tag='[ZG:E]', level='E'),
+        *recovery,
+        *negative_report(pid),
+    ]
+
+
+@pytest.mark.parametrize(('retry_logs', 'expected'), [
+    (scheduler_failure_round(43), DETECTION_CODE),
+    (scheduler_failure_round(42), 'AGGREGATION_TYPE_EMPTY'),
+    (negative_report(43), 'AGGREGATION_TYPE_EMPTY'),
+    (scheduler_failure_round(43, recovery=[event('load_start', 37, pid=43)]),
+     'AGGREGATION_TYPE_EMPTY'),
+])
+def test_aborted_scheduler_needs_two_distinct_empty_runs(retry_logs, expected):
+    first = parse_autodetector_fields(scheduler_failure_round(42))
+    second = parse_autodetector_fields(retry_logs)
+    first['_google_play_installs'] = second['_google_play_installs'] = 10_000_000
+    assert detection_field_issue(first)[0] == 'AGGREGATION_TYPE_EMPTY'
+    result = detect_aggregation_with_one_retry(
+        'com.demo.game', lambda: second, first_fields=first,
+        restart_app=lambda _: (True, '重启完成'), wait_seconds=0,
+    )
+    assert result['code'] == expected and result['attempts'] == 2
+    if expected == DETECTION_CODE:
+        assert 'adMediation=null' in result['message']
+        assert not non_game_empty_backend_note(result['fields'])
+
+
 def test_environment_result_does_not_restart_app_or_retry_detection():
     f = parse_autodetector_fields(module_errors() + negative_report())
     restart = Mock(); extract = Mock(return_value=f)
@@ -222,7 +256,7 @@ def run_listener(monkeypatch, logs, *, budget=None, timeout=60):
         q.put(None)
     monkeypatch.setattr(ad_replay, '_start_logcat_reader', reader)
     monkeypatch.setattr(ad_replay.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout='', stderr=''))
-    monitor = SimpleNamespace(reset=lambda: None, poll=lambda: {'ok': True}, observe_log_line=lambda _: None)
+    monitor = SimpleNamespace(reset=lambda *, launch_started_at: None, poll=lambda: {'ok': True}, observe_log_line=lambda _: None)
     monkeypatch.setattr(ad_replay, 'PackageRuntimeMonitor', lambda *a, **kw: monitor)
     monkeypatch.setattr(ad_replay, 'current_budget', lambda: budget)
     result = ad_replay.run_ad_replay_check('com.example.game', '10000',
@@ -249,7 +283,7 @@ def test_grace_cannot_exceed_shared_remaining_budget(monkeypatch):
         @property
         def remaining(self):
             self.calls += 1
-            return 20 if self.calls == 1 else 0
+            return 60 if self.calls == 1 else 0
     budget = Budget()
     result = run_listener(monkeypatch, [failure()], budget=budget)
     assert result['code'] == 'SDK_INITIALIZATION_NOT_READY'

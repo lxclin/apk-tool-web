@@ -47,6 +47,29 @@ def test_saved_reason_stage_and_pending_count_are_shown_without_mutating_checkpo
     assert saved == before
 
 
+def test_running_queue_label_is_not_presented_as_a_stopped_previous_queue():
+    saved = checkpoint()
+    saved['status'] = 'active'
+    a = app(saved)
+    a._automation_running = True
+    before = deepcopy(saved)
+    a._automation_refresh_checkpoint_ui()
+    text = a._automation_checkpoint_status.config.call_args.kwargs['text']
+    assert text.startswith('当前队列正在处理 com.example.task1')
+    assert '剩余 2 个（含当前包）' in text
+    assert '上次队列停在' not in text
+    assert a._automation_resume_btn.configure.call_args.kwargs['state'] == 'disabled'
+    assert saved == before
+
+
+def test_idle_saved_queue_keeps_recovery_label():
+    a = app(checkpoint())
+    a._automation_refresh_checkpoint_ui()
+    text = a._automation_checkpoint_status.config.call_args.kwargs['text']
+    assert text.startswith('上次队列停在')
+    assert a._automation_resume_btn.configure.call_args.kwargs['state'] == 'normal'
+
+
 def test_structured_vpn_interruption_takes_precedence_over_old_error():
     saved = checkpoint()
     saved['interruption'] = {'code': 'CLASH_VPN_NOT_CONNECTED', 'message': 'Clash VPN 未连接'}

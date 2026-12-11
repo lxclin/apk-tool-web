@@ -68,13 +68,18 @@ def test_unchanged_incomplete_positive_results_do_not_repeat_probes():
 
 
 def test_changed_id_or_completed_report_gets_immediate_source_checks():
-    c=SupplementCadence(clock=lambda:0)
+    now=[0]
+    c=SupplementCadence(clock=lambda:now[0])
     f={'最终判断':'MAX聚合','插屏聚合id':'abcdef1234567890'}
     assert c.should_read(f,[START],scope=SCOPE)
     assert not c.should_read(f,[START],scope=SCOPE)
     assert c.should_read({**f,'插屏聚合id':'abcdef1234567891'},[START],scope=SCOPE)
     full={**f,'_autodetector_report_complete':True}
     assert c.should_read(full,[START],scope=SCOPE)
+    # v93: a newly complete report is immediate, an unchanged footer is not
+    # permission to repeat expensive source checks on every poll.
+    assert not c.should_read(full,[START],scope=SCOPE)
+    now[0]=30
     assert c.should_read(full,[START],scope=SCOPE)
 
 

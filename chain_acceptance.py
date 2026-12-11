@@ -77,6 +77,10 @@ def _replay_check(report, events):
         return _check('unknown')
     if claims_success and terminal and terminal not in SUCCESS:
         return _check('issue', {'code': 'REPLAY_RESULT_CONTRADICTION'})
+    if last.get('platform'):
+        # A platform trial uses a fresh backend configuration and process.
+        # The winner cannot borrow formats or displays from the earlier trial.
+        attempts = [(index, row) for index, row in attempts if row.get('platform') == last['platform']]
     required, displayed, known = set(), set(), set()
     for _, attempt in attempts:
         for kind in FORMATS:

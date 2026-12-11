@@ -16,6 +16,7 @@ from typing import Any
 from af_key_validation import usable_af_key, key_assessment
 from adaptation_metrics import metrics_by_version
 from chain_acceptance import summarize_chains
+from automation_errors import is_backend_package_missing
 
 
 EMPTY_VALUES = {"", "未找到", "暂未找到", "none", "null", "unknown"}
@@ -53,6 +54,10 @@ def field_snapshot(fields: dict[str, Any] | None) -> dict[str, Any]:
         "af_key_present": bool(usable_af_key(fields)),
         "af_key_check": key_assessment(fields),
         "detection_attempts": _safe_int(fields.get("_aggregation_detection_attempts")),
+        "detector_progress": {key: fields['_detector_progress'][key]
+                              for key in ('phase', 'at', 'pending', 'pid', 'static_step',
+                                          'static_step_state', 'static_elapsed_seconds', 'static_step_elapsed_seconds')
+                              if key in (fields.get('_detector_progress') or {})},
         "detection_retry_exhausted": bool(fields.get("_detection_retry_exhausted")),
         "runtime_code": str(fields.get("_runtime_code") or "")[:80],
         "runtime_rule": str(fields.get("_runtime_rule_id") or "")[:80],
@@ -96,6 +101,10 @@ def replay_snapshot(result: dict[str, Any] | None, *, round_number: int) -> dict
             for item in result['configuration_mismatch'][:2] if isinstance(item, dict)]
     if isinstance(result.get('live_log_diagnostics'), dict):
         summary['live_log_diagnostics'] = dict(result['live_log_diagnostics'])
+    if isinstance(result.get('replay_startup_timing'), dict):
+        timing = result['replay_startup_timing']
+        summary['replay_startup_timing'] = {key: timing[key] for key in (
+            'pid', 'source', 'first_trigger_seconds_by_type') if key in timing}
     if isinstance(result.get('archive_recheck'), dict):
         summary['archive_recheck'] = dict(result['archive_recheck'])
     if result.get('log_reader_error'):
@@ -144,6 +153,14 @@ def replay_snapshot(result: dict[str, Any] | None, *, round_number: int) -> dict
                             (attribution.get('target_failures') or [])[:4]
                             if isinstance(item, dict)],
         }
+    if result.get('max_load_diagnostics'):
+        # Compact progress snapshots deliberately omit ad IDs and SDK keys.
+        # The full diagnostic remains in the replay result/raw UID archive.
+        summary['max_load_diagnostics'] = [
+            {key: value for key, value in row.items() if key != 'ad_unit_id'}
+            for row in result['max_load_diagnostics'][-16:]]
+    if result.get('max_scheduler_blocks'):
+        summary['max_scheduler_blocks'] = result['max_scheduler_blocks'][-8:]
     for ad_type in ("interstitial", "rewarded"):
         state = result.get(ad_type) or {}
         summary[ad_type] = {
@@ -153,7 +170,8 @@ def replay_snapshot(result: dict[str, Any] | None, *, round_number: int) -> dict
             "error_count": len(state.get("errors") or []),
         }
         for key in ('last_load_seconds', 'display_after_request_seconds', 'last_failure_status', 'last_failure_reason',
-                    'last_failure_code', 'last_failure_platform', 'request_in_flight', 'load_timeout_source'):
+                    'last_failure_code', 'last_failure_platform', 'request_in_flight', 'load_timeout_source',
+                    'load_callback_diagnosis'):
             if state.get(key) is not None and state.get(key) != '':
                 summary[ad_type][key] = state[key]
     return summary
@@ -325,9 +343,14 @@ def analyze_reports(reports: list[dict], *, now: datetime | None = None) -> dict
             if len(replay_events) >= 3:
                 add(package, "MANY_REPLAY_ROUNDS", "medium", [item],
                     f"单次执行启动了 {len(replay_events)} 轮回放，建议检查候选 ID 和超时")
+            cp_missing = is_backend_package_missing(item.get("result_code"), item.get("message"))
             failures = [event for event in item.get("events") or []
                         if event.get("stage") in {"asana_notes_written", "backend_submitted"}
-                        and (event.get("data") or {}).get("status") == "failed"]
+                        and (event.get("data") or {}).get("status") == "failed"
+                        and not (cp_missing and event.get("stage") == "backend_submitted"
+                                 and is_backend_package_missing(
+                                     ((event.get("data") or {}).get("details") or {}).get("code"),
+                                     item.get("message")))]
             if failures:
                 add(package, "PERSISTENCE_STEP_FAILED", "high", [item],
                     "Asana 或后台写入失败，需核对最终任务状态")
@@ -343,8 +366,15 @@ def analyze_reports(reports: list[dict], *, now: datetime | None = None) -> dict
                                 if event.get("stage") == "process_cleanup"
                                 and (event.get("data") or {}).get("status") == "failed"]
             if cleanup_failures:
-                add(package, "PROCESS_CLEANUP_FAILED", "high", [item],
-                    "适配后未能确认目标应用进程退出，需检查设备与后续任务")
+                device_unavailable = item.get('result_code') in {
+                    'CLASH_VPN_DEVICE_UNAVAILABLE', 'ADB_DEVICE_DISCONNECTED',
+                    'ADB_DEVICE_UNAVAILABLE', 'DEVICE_DISCONNECTED'}
+                if device_unavailable:
+                    add(package, 'DEVICE_UNAVAILABLE', 'high', [item],
+                        '设备不可用导致队列中断，收尾时也未能确认进程退出；恢复原设备后复检')
+                else:
+                    add(package, "PROCESS_CLEANUP_FAILED", "high", [item],
+                        "适配后未能确认目标应用进程退出，需检查设备与后续任务")
 
     findings.sort(key=lambda item: ({"high": 0, "medium": 1, "low": 2}[item["severity"]], item["package_name"], item["code"]))
     latest_counts = Counter(history[-1].get("status", "unknown") for history in by_package.values())

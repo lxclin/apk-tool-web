@@ -8,7 +8,7 @@ def test_version_and_runtime_are_visible():
     info = get_build_info()
     assert info["version"] == APP_VERSION
     assert info["runtime"] in {"source", "packaged"}
-    assert info["edition"] in {"source", "standard", "internal"}
+    assert info["edition"] in {"source", "standard", "internal", "distribution"}
     assert APP_VERSION in build_label()
 
 

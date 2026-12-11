@@ -50,6 +50,115 @@ def capture():
     return prior() + [line('ZGSDK.AutoDetector: 开始聚合平台检测...', pid='202', stamp='12:00:30.000')] + current()
 
 
+def test_report_uses_same_process_late_debugger_inventory():
+    lines = [row for row in prior() if '聚合id:' not in row]
+    lines.insert(1, line('AppLovinSdk: [AppLovinSdk] setMediationProvider(mediationProvider=max)'))
+    inventory = [line('AppLovinSdk: ' + text, stamp='12:00:02.000') for text in (
+        '========== AD UNITS ==========', 'Identifier - ' + REWARD,
+        'Format - REWARDED', '========== END ==========')]
+    result = parse_autodetector_fields(lines + inventory)
+    assert result['激励视频聚合id'] == REWARD
+    assert result['广告ID识别来源'] == 'max_native_debugger_inventory'
+    assert not parse_autodetector_fields(lines + inventory[:-1])['激励视频聚合id']
+    foreign = [row.replace(' 101 202 ', ' 303 202 ') for row in inventory]
+    assert not parse_autodetector_fields(lines + foreign)['激励视频聚合id']
+
+
+def test_incomplete_report_keeps_native_max_only_with_matching_request_and_load():
+    key = 'a' * 86
+    lines = [line(prefix) for prefix in (
+        'ZGSDK.AutoDetector: AppLovin SDK Key: ' + key,
+        'AppLovinSdk: SDK Key: ' + key, 'AppLovinSdk: Mediation Provider: max')]
+    request = line('AppLovinSdk: [HealthEventsReporter] Reporting mediated_ad_requested with extra '
+                   'parameters collection [{ad_unit_id=' + REWARD + ', ad_format=REWARDED}]')
+    loaded = current()[-1].replace(' 303 202 ', ' 101 202 ').replace('12:01:00.000', '12:00:02.000')
+    recovered = parse_autodetector_fields(lines + [request, loaded])
+    assert recovered['最终判断'].startswith('MAX聚合') and recovered['激励视频聚合id'] == REWARD
+    assert recovered['_autodetector_report_complete'] is False
+    assert detection_field_issue(recovered)[0] == 'DETECTION_REPORT_INCOMPLETE'
+    assert not parse_autodetector_fields(lines + [loaded])['最终判断']
+    foreign = line('LevelPlaySDK: API init(appKey:other-key)')
+    assert not parse_autodetector_fields(lines + [foreign, request, loaded])['最终判断']
+
+
+def test_incomplete_report_share_is_scoped_and_records_candidates(monkeypatch):
+    from types import SimpleNamespace
+    import gui
+    from adb_pusher import _bound_device_serial
+    from automation_timing import detection_review
+
+    app = gui.APKToolApp.__new__(gui.APKToolApp)
+    app._automation_current_package_name = lambda: PKG
+    app._cached_uid = UID
+    app._automation_raw_log_archive = SimpleNamespace(package=PKG, uid=UID, device_serial=SERIAL)
+    app._automation_stop_event = threading.Event()
+    app._automation_report_event = Mock()
+    app._automation_log = Mock()
+    app._safe_after = Mock()
+    def capture_share(**options):
+        assert options['expected_package'] == PKG and _bound_device_serial.get() == SERIAL
+        return {'ok': True, 'code': 'MAX_DEBUGGER_IDS_CAPTURED', 'rewarded_ids': [REWARD]}
+    monkeypatch.setattr(gui, 'capture_max_debugger_ad_units', capture_share)
+    review = detection_review({'AppLovin SDK Key': 'a' * 86, '_autodetector_report_complete': False},
+                              'DETECTION_REPORT_INCOMPLETE', '检测报告未完成')
+    result = app._automation_recover_max_debugger_sync(review)
+    assert result['fields']['MAX Share 激励候选ID'] == REWARD
+    assert result['code'] == 'DETECTION_REPORT_INCOMPLETE'
+    assert app._automation_report_event.call_args.kwargs['details']['rewarded_count'] == 1
+
+
+@pytest.mark.parametrize('backend_reward, captured_rewards, recovered, capture_count', [
+    (REWARD, ['1111111111111111', REWARD], REWARD, 1),
+    (REWARD, ['1111111111111111'], '', 1),
+    ('', [REWARD], '', 0),
+])
+def test_partial_max_share_only_recovers_confirmed_backend_slot(
+        monkeypatch, backend_reward, captured_rewards, recovered, capture_count):
+    from types import SimpleNamespace
+    import gui
+
+    app = gui.APKToolApp.__new__(gui.APKToolApp)
+    app._automation_current_package_name = lambda: PKG
+    app._cached_uid = UID
+    app._automation_raw_log_archive = SimpleNamespace(package=PKG, uid=UID, device_serial=SERIAL)
+    app._automation_stop_event = threading.Event()
+    app._automation_report_event = Mock()
+    app._automation_log = Mock()
+    app._safe_after = Mock()
+    app.cp_adapt_api_url_var = Mock(get=lambda: 'https://cp.test/cp_adapt/list')
+    app.cp_adapt_x_token_var = Mock(get=lambda: 'x-token')
+    app.cp_adapt_token_var = Mock(get=lambda: 'token')
+    lookup = Mock(return_value={'aggr_platform': 'max', 'aggr_jilishipin_id': backend_reward})
+    capture_share = Mock(return_value={
+        'ok': True, 'rewarded_ids': captured_rewards, 'interstitial_ids': ['2222222222222222'],
+    })
+    monkeypatch.setattr(gui, 'read_backend_package_for_adaptation', lookup)
+    monkeypatch.setattr(gui, 'capture_max_debugger_ad_units', capture_share)
+    fields = {
+        '最终判断': 'MAX聚合（强关系证据确认）',
+        '归因平台': 'Adjust',
+        '初始Activity': 'com.example.MainActivity',
+        'SDK列表': [{'名称': 'AppLovin', 'key': 'A' * 86}],
+        '插屏聚合id': INTER,
+        '激励视频聚合id': '',
+        '_detector_package': PKG,
+    }
+    detection = {'ok': True, 'code': 'AGGREGATION_TYPE_DETECTED', 'fields': fields}
+
+    result = app._automation_recover_max_debugger_sync(detection)
+
+    lookup.assert_called_once_with(PKG, api_url='https://cp.test/cp_adapt/list',
+                                   x_token='x-token', token='token', timeout_seconds=8)
+    assert capture_share.call_count == capture_count
+    assert result['fields']['插屏聚合id'] == INTER
+    assert result['fields']['激励视频聚合id'] == recovered
+    assert fields['激励视频聚合id'] == ''
+    if recovered:
+        assert result['fields']['_max_debugger_recovered_backend_ad_units'] == {'aggr_jilishipin_id': REWARD}
+    else:
+        assert result is detection
+
+
 def run_for(*, pids=None, owners=None, component=None, stop=None):
     calls = []
     pid_values = iter(pids or ['303', '303'])

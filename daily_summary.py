@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from automation_errors import (PARAMETER_REVIEW_CODES, SPECIFIC_REVIEW_CODES, specific_review_status,
+    BACKEND_PACKAGE_NOT_FOUND, PACKAGE_DELISTED_STATUS, is_backend_package_missing)
+
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
+from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
 from auto_asana.main import generate_target_dates, parse_asana_precheck_task
+from replay_reporting import FULL_REPLAY_LABEL, PARTIAL_REPLAY_LABEL
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -45,6 +50,7 @@ AUTOMATION_MARKER_RE = re.compile(r"^【APK Tool[^】]*】\s*")
 AUTOMATION_CODE_RE = re.compile(
     r"^【APK Tool\s*自动化适配：([A-Z0-9_]+)】", re.I
 )
+FOREGROUND_PRECHECK_RE = re.compile(r"^【APK Tool\s*页面预检：APP_FOREGROUND_NOT_CONFIRMED】")
 REVIEW_AUTOMATION_CODES = frozenset({
     "MANUAL_CHECK_REQUIRED",
     "AGGREGATION_TYPE_EMPTY",
@@ -55,8 +61,8 @@ REVIEW_AUTOMATION_CODES = frozenset({
     "MAX_INFERRED_REPLAY_UNVERIFIED",
     "REPLAY_ENVIRONMENT_REVIEW",
     "DETECTION_SDK_ENVIRONMENT_REVIEW",
-    "DETECTION_LOG_INCOMPLETE", "DETECTION_SUPPLEMENT_FAILED",
-    "PRECHECK_TASK_EXCEPTION",
+    "DETECTION_LOG_INCOMPLETE", "DETECTION_SUPPLEMENT_FAILED", "DETECTION_REPORT_INCOMPLETE",
+    "PRECHECK_TASK_EXCEPTION", "TOOL_EXECUTION_ERROR", "AUTOMATION_FAILED",
 })
 URL_RE = re.compile(r"https?://\S+")
 BACKEND_DETAIL_RE = re.compile(
@@ -77,17 +83,18 @@ def _business_comment_text(text: str) -> str:
 # exhausted.  They must appear in the daily issue total even when an older
 # comment did not explicitly include the words "暂不适配".
 STRUCTURED_AUTOMATION_ISSUES = {
+    BACKEND_PACKAGE_NOT_FOUND: PACKAGE_DELISTED_STATUS,
     "AF_KEY_EMPTY": "af_key为空，暂不适配",
     "APPLOVIN_SDK_KEY_EMPTY": "AppLovin SDK Key为空，暂不适配",
     "SUSPECTED_WHITE_PACKAGE": "疑似白包，暂不适配",
     "SUSPECTED_WHITE_PACKAGE_REVIEW": "疑似白包，暂不适配",
     "LOGCAT_ENDED": "聚合回放失败（Logcat监听提前结束），暂不适配",
-    "AUTOMATION_FAILED": "自动化适配失败，暂不适配",
 }
 
 # Ordered from the most specific outcome to broader symptoms so every task is
 # counted once even when a comment contains several related phrases.
 ISSUE_REASON_RULES = (
+    ('package_delisted', PACKAGE_DELISTED_STATUS, re.compile(r'包体已下架')),
     (
         "applovin_sdk_key_missing",
         "AppLovin SDK Key为空",
@@ -441,8 +448,43 @@ def classify_task_comments(
             aggregation_reason = ""
             continue
         automation_match = AUTOMATION_CODE_RE.match(text.strip())
+        code = automation_match.group(1).upper() if automation_match else ''
+        if aggregation_state in {'success', 'partial_success'}:
+            if code in PARAMETER_REVIEW_CODES:
+                continue
+            if code == 'RECHECK_REQUESTED':
+                aggregation_state = aggregation_reason = ''
+                continue
+        if aggregation_reason == PACKAGE_DELISTED_STATUS:
+            if code == 'RECHECK_REQUESTED':
+                aggregation_state = aggregation_reason = ''
+                continue
+            if code not in {'AGGREGATION_REPLAY_SUCCESS', 'AGGREGATION_REPLAY_PARTIAL_SUCCESS'} and (
+                automation_match or not (AGGREGATION_SUCCESS_RE.search(text) or _has_explicit_blacklist_marker(text))
+            ):
+                continue
+        if FOREGROUND_PRECHECK_RE.match(text):
+            reason = specific_review_status('APP_FOREGROUND_NOT_CONFIRMED', text)
+            if reason != '页面检查已取消' and aggregation_state in {'', 'review'}:
+                aggregation_state = 'review'
+                aggregation_reason = reason + '，需人工检查'
+            continue
         if automation_match:
-            code = automation_match.group(1).upper()
+            if code == 'AGGREGATION_REPLAY_PARTIAL_SUCCESS':
+                aggregation_state = 'partial_success'
+                aggregation_reason = '；'.join(line.strip() for line in text.splitlines()
+                    if line.strip().startswith(('插屏广告：', '激励视频：')))
+                continue
+            if code == 'AGGREGATION_REPLAY_SUCCESS':
+                aggregation_state = 'success'
+                aggregation_reason = ''
+                continue
+            if is_backend_package_missing(code, text):
+                code = BACKEND_PACKAGE_NOT_FOUND
+            if code in SPECIFIC_REVIEW_CODES:
+                aggregation_state = 'review'
+                aggregation_reason = specific_review_status(code, text) + '，需人工检查'
+                continue
             if code == "AGGREGATION_RESULT_INCOMPLETE" and re.search(r"聚合(?:平台)?(?:证据|结果|判断)?冲突", AUTOMATION_MARKER_RE.sub("", text).strip().splitlines()[0]):
                 aggregation_state = "review"
                 aggregation_reason = "聚合平台证据冲突，待复检确认"
@@ -470,7 +512,10 @@ def classify_task_comments(
                     "DETECTION_SDK_ENVIRONMENT_REVIEW": "广告SDK环境异常，待人工检查",
                     "DETECTION_LOG_INCOMPLETE": "日志未采集完整，需重新检测",
                     "DETECTION_SUPPLEMENT_FAILED": "设备参数补查失败，需重新检测",
+                    "DETECTION_REPORT_INCOMPLETE": "检测器未输出完整报告，需重新检测",
                     "PRECHECK_TASK_EXCEPTION": "预检程序异常，待人工检查",
+                    "TOOL_EXECUTION_ERROR": "工具执行异常，需检查日志后重试",
+                    "AUTOMATION_FAILED": "工具执行异常，需检查日志后重试",
                 }[code]
                 continue
             structured_reason = STRUCTURED_AUTOMATION_ISSUES.get(code)
@@ -511,6 +556,9 @@ def render_daily_summary(
     issues: list[dict[str, str]],
     action_success: list[str],
     action_issues: list[dict[str, str]] | None = None,
+    *,
+    reviews: list[dict[str, str]] | None = None,
+    partial_successes: list[dict[str, str]] | None = None,
 ) -> str:
     action_issues = action_issues or []
     aggregation_success = list(dict.fromkeys(p.strip() for p in aggregation_success if p and p.strip()))
@@ -523,18 +571,28 @@ def render_daily_summary(
     blacklist_summary = _format_issue_state_summary(issues, "blacklist", "加黑")
     lines = [
         f"【{target_date.month}.{target_date.day}】",
-        f"完成{len(aggregation_success)}个聚合适配",
+        (f"{len(aggregation_success)}个{FULL_REPLAY_LABEL}" if partial_successes
+         else f"完成{len(aggregation_success)}个聚合适配"),
         *aggregation_success,
+    ]
+    if partial_successes:
+        lines.extend(["", f"{len(partial_successes)}个{PARTIAL_REPLAY_LABEL}"])
+        lines.extend(f"{item['package_name']}：{item['reason']}" if item['reason'] else item['package_name']
+                     for item in partial_successes)
+    lines.extend([
         "",
         (
             f"{len(issues)}个聚合适配问题:"
             f"{not_adapted_summary}；{blacklist_summary}"
         ),
         "",
-    ]
+    ])
     lines.extend(
         f"{item['package_name']}：{item['reason']}" for item in issues
     )
+    if reviews:
+        lines.extend(["", f"{len(reviews)}个待人工检查"])
+        lines.extend(f"{item['package_name']}：{item['reason']}" for item in reviews)
     lines.extend(
         [
             "",
@@ -558,8 +616,7 @@ def render_daily_summary(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def generate_daily_asana_summary(client, project_gid: str, target_date: date) -> dict:
-    """Read one date section and produce the configured text summary."""
+def _daily_asana_section(client, project_gid: str, target_date: date) -> tuple[str, str]:
     _, section_name = generate_target_dates(target_date)
     sections = client.sections.get_sections_for_project(str(project_gid or "").strip())
     section = next(
@@ -572,12 +629,18 @@ def generate_daily_asana_summary(client, project_gid: str, target_date: date) ->
     )
     if section is None:
         raise ValueError(f"Asana 中没有找到 {section_name} 分组")
+    return section_name, str(section.get("gid") or "")
 
+
+def generate_daily_asana_summary(client, project_gid: str, target_date: date) -> dict:
+    """Read one date section and produce the configured text summary."""
+    section_name, section_gid = _daily_asana_section(client, project_gid, target_date)
     tasks = client.tasks.get_tasks_for_section(
-        str(section.get("gid") or ""),
+        section_gid,
         opt_fields=["gid", "name", "notes", "completed", "permalink_url"],
     )
     aggregation_success: list[str] = []
+    partial_successes = []
     action_success: list[str] = []
     action_issues: list[dict[str, str]] = []
     issues: list[dict[str, str]] = []
@@ -600,6 +663,8 @@ def generate_daily_asana_summary(client, project_gid: str, target_date: date) ->
         result = classify_task_comments(package_name, comments)
         if result["aggregation_state"] == "success":
             aggregation_success.append(package_name)
+        elif result["aggregation_state"] == "partial_success":
+            partial_successes.append({"package_name": package_name, "reason": result["aggregation_reason"]})
         elif result["aggregation_state"] in {"not_adapted", "blacklist"}:
             issues.append(
                 {
@@ -628,6 +693,7 @@ def generate_daily_asana_summary(client, project_gid: str, target_date: date) ->
         "task_count": len(tasks),
         "comment_count": scanned_comments,
         "aggregation_success_count": len(aggregation_success),
+        "aggregation_partial_success_count": len(partial_successes),
         "issue_count": len(issues),
         "not_adapted_count": sum(item["state"] == "not_adapted" for item in issues),
         "blacklist_count": sum(item["state"] == "blacklist" for item in issues),
@@ -646,5 +712,140 @@ def generate_daily_asana_summary(client, project_gid: str, target_date: date) ->
             issues,
             action_success,
             action_issues,
+            reviews=reviews,
+            partial_successes=partial_successes,
         ),
+    }
+
+
+PANDA_MENTION_RE = re.compile(r"(?<![\w.@-])@panda(?![A-Za-z0-9_.-])", re.I | re.ASCII)
+PANDA_ISSUE_RE = re.compile(
+    r"失败|异常|报错|闪退|卡死|黑屏|无法|不能|未成功|未通过|不通过|无反应|"
+    r"未触发|未展示|未找到|缺失|待(?:排查|复检|复测|确认)|需(?:要)?(?:排查|人工检查)",
+)
+RESOLVED_ISSUE_RE = re.compile(r"已(?:解决|修复|恢复正常)(?!吗)|(?:问题|故障|异常)(?:解决|修复)(?=[，。,.\s]|$)")
+PANDA_REQUEST_RE = re.compile(
+    r"(?:(?:请|麻烦|辛苦)?(?:帮忙|帮我)?(?:看(?:下|一下|看)|"
+    r"(?:确认|排查|复查|跟进|处理)(?:下|一下)?)(?:这个问题|这个|问题)?[吧哈哦]?)?"
+)
+PANDA_LOOKBACK_COMMENTS = 3
+PANDA_RETEST_PASSED_RE = re.compile(r"(?:复测|复检|重测)(?:已)?(?:通过|成功|正常)")
+NEGATED_ISSUE_RE = re.compile(r"(?:没有|未发现|无)(?:问题|故障|异常|报错|闪退|失败)")
+
+
+def _panda_mention(story: dict) -> tuple[bool, str]:
+    """Return the Panda tag status and the displayed text."""
+    html_text = story.get("html_text")
+    if html_text:
+        try:
+            body = ElementTree.fromstring(html_text)
+        except ElementTree.ParseError:
+            pass
+        else:
+            tagged = any(
+                "".join(link.itertext()).strip().lower() in {"@panda", "panda"}
+                for link in body.iterfind('.//a[@data-asana-type="user"]')
+            )
+            display_text = "".join(body.itertext()).strip(" \t\n\r，,。:：")
+            return tagged, display_text
+    text = str(story.get("text") or "").strip(" \t\n\r，,。:：")
+    return bool(PANDA_MENTION_RE.search(text)), text
+
+
+def _panda_issue_reason(text: str, package_name: str) -> str:
+    text = PANDA_MENTION_RE.sub("", text)
+    text = URL_RE.sub("", text).strip(" \t\n\r，,。:：")
+    if not text or RESOLVED_ISSUE_RE.search(text):
+        return ""
+    outcome = classify_task_comments(package_name, [DailyComment(text)])
+    passed = outcome["aggregation_state"] in {"success", "partial_success"}
+    reason = outcome["action_issue"] or ("" if passed else outcome["aggregation_reason"])
+    if not reason and not (passed or outcome["action_success"]):
+        issue_line = next((line for line in _business_comment_text(text).splitlines()
+                           if PANDA_ISSUE_RE.search(NEGATED_ISSUE_RE.sub("", line))), "")
+        if issue_line:
+            reason = concise_issue_reason(issue_line, package_name)
+    return re.sub(r"(?<=暂不适配)[，,。 ]+(?:还)?(?:需|需要)(?:进一步)?排查$", "", reason).rstrip("，,。 ")
+
+
+def _panda_issue_entry(stories, task, raw_task, project_gid, target_date):
+    comments = sorted(
+        (story for story in stories
+         if (story.get("resource_subtype") or story.get("type")) in {"comment_added", "comment"}
+         and _comment_local_date(story.get("created_at")) == target_date),
+        key=lambda story: story["created_at"],
+    )
+    request_index = None
+    for index in range(len(comments) - 1, -1, -1):
+        issue = comments[index]
+        tagged, display_text = _panda_mention(issue)
+        if RESOLVED_ISSUE_RE.search(display_text) or PANDA_RETEST_PASSED_RE.search(display_text):
+            break
+        reason = _panda_issue_reason(display_text, task.package_name)
+        if not reason:
+            if AGGREGATION_SUCCESS_RE.search(display_text) or ACTION_SUCCESS_RE.search(display_text):
+                break
+            if tagged:
+                request = re.sub(r"[\s，,。:：!！?？]", "", PANDA_MENTION_RE.sub("", display_text))
+                if request.lower() == "panda" or PANDA_REQUEST_RE.fullmatch(request):
+                    request_index = index
+            continue
+        near_request = request_index is not None and request_index - index <= PANDA_LOOKBACK_COMMENTS
+        if not tagged and not near_request:
+            continue
+        owner = (raw_task.get("assignee") or issue.get("created_by") or {}).get("name")
+        owner = " ".join((owner or "未分配").lower().split())
+        title = " ".join((raw_task.get("name") or "").split())
+        task_url = f"https://app.asana.com/0/{project_gid}/{task.gid}"
+        story_gid = issue.get("gid")
+        url = f"{task_url}/{story_gid}/f" if story_gid else raw_task.get("permalink_url") or task_url
+        return f"{target_date.month}.{target_date.day} {owner} {task.package_name}{title} {reason}\n\n{url}"
+    return ""
+
+
+def generate_daily_asana_panda_issues(client, project_gid: str, target_date: date, *, previous: dict | None = None) -> dict:
+    """Read Panda-tagged issues, retrying only failed task reads when given the previous result."""
+    project_gid = project_gid.strip()
+    if previous is not None:
+        if (previous["project_gid"], previous["target_date"]) != (project_gid, target_date):
+            raise ValueError("重试日期和项目须与上次读取一致")
+        section_name = previous["section_name"]
+        task_count = previous["task_count"]
+        tasks = previous["failed_tasks"]
+        task_entries = previous["task_entries"].copy()
+    else:
+        section_name, section_gid = _daily_asana_section(client, project_gid, target_date)
+        tasks = list(client.tasks.get_tasks_for_section(
+            section_gid, opt_fields=["gid", "name", "notes", "assignee.name", "permalink_url"],
+        ))
+        task_count = len(tasks)
+        task_entries = {}
+
+    failed_tasks = []
+    for raw_task in tasks:
+        task = parse_asana_precheck_task(raw_task)
+        if not task.gid or not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", task.package_name):
+            continue
+        task_entries[task.gid] = ""
+        try:
+            stories = list(client.stories.get_stories_for_task(
+                task.gid, opt_fields=["gid", "text", "html_text", "resource_subtype", "type",
+                                      "created_at", "created_by.name"],
+            ))
+        except Exception:
+            failed_tasks.append(raw_task)
+            continue
+        task_entries[task.gid] = _panda_issue_entry(stories, task, raw_task, project_gid, target_date)
+
+    entries = [entry for entry in task_entries.values() if entry]
+    return {
+        "project_gid": project_gid,
+        "target_date": target_date,
+        "section_name": section_name,
+        "task_count": task_count,
+        "read_count": len(task_entries) - len(failed_tasks),
+        "failed_tasks": failed_tasks,
+        "task_entries": task_entries,
+        "issue_count": len(entries),
+        "text": "\n\n".join(entries),
     }

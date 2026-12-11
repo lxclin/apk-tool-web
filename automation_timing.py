@@ -4,9 +4,11 @@ import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from automation_errors import ART_RUNTIME_REVIEW_CODE
 
-DETECTION_REVIEW_CODES = frozenset({'DETECTION_STAGE_TIMEOUT', 'DETECTION_LOG_INCOMPLETE', 'DETECTION_SUPPLEMENT_FAILED', 'DETECTION_SDK_ENVIRONMENT_REVIEW', 'GOOGLE_LOGIN_REVIEW',
-                                  'INJECTION_NETWORK_REVIEW', 'APP_LAUNCH_ENTRY_REVIEW', 'DETECTION_RETRY_CHANGED'})
+DETECTION_REVIEW_CODES = frozenset({'DETECTION_REPORT_INCOMPLETE', 'DETECTION_STAGE_TIMEOUT', 'DETECTION_LOG_INCOMPLETE', 'DETECTION_SUPPLEMENT_FAILED', 'DETECTION_SDK_ENVIRONMENT_REVIEW', 'GOOGLE_LOGIN_REVIEW',
+                                  'INJECTION_NETWORK_REVIEW', 'APP_LAUNCH_ENTRY_REVIEW', 'DETECTION_RETRY_CHANGED',
+                                  ART_RUNTIME_REVIEW_CODE})
 _operation_budget = ContextVar('apk_tool_operation_budget', default=None)
 
 
@@ -100,8 +102,11 @@ def detection_review(fields, code, message, *, timing=None):
 
 
 @contextmanager
-def operation_budget(seconds):
+def operation_budget(seconds, *, reuse_parent=False):
     parent = _operation_budget.get()
+    if reuse_parent and parent is not None and parent.remaining <= seconds:
+        yield parent
+        return
     timer = ElapsedBudget(min(seconds, parent.remaining) if parent else seconds)
     token = _operation_budget.set(timer)
     try:

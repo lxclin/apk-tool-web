@@ -72,7 +72,8 @@ def test_runtime_levelplay_blocks_stale_iron_verdict_until_confirmed():
     assert not build_aggregation_assessment(f)['auto_submit']
     assert 'aggr_platform' not in build_backend_url(f, 'com.example')
     lines += ['ZGSDK.AutoDetector: 最终判断: LevelPlay聚合',
-              'ZGSDK.AutoDetector: LevelPlay:', 'ZGSDK.AutoDetector: 插屏聚合id: correct-i']
+              'ZGSDK.AutoDetector: LevelPlay:', 'ZGSDK.AutoDetector: 插屏聚合id: correct-i',
+              'ZGSDK.AutoDetector: 日志分析:']
     f = parse_autodetector_fields(lines)
     assert not f.get('_aggregation_evidence_conflict')
     assert f['聚合判定历史'] == ['ironsource', 'levelplay']
@@ -102,7 +103,8 @@ def test_real_levelplay_api_units_exclude_adapter_placement_ids_without_attribut
         'LevelPlaySDK: API LevelPlayInterstitialAd <init> - adUnitId: real-i, config: Config()',
         'LevelPlaySDK: ADAPTER_API FacebookInterstitialAdapter placementId: network-i',
         'LevelPlaySDK: ADAPTER_API FacebookInterstitialAdapter adUnitId: network-unit-i',
-        'LevelPlaySDK: ADAPTER_API FacebookRewardedAdapter placementId: network-r']
+        'LevelPlaySDK: ADAPTER_API FacebookRewardedAdapter placementId: network-r',
+        'ZGSDK.AutoDetector: 日志分析:']
     f = parse_autodetector_fields(lines)
     assert f['插屏聚合id'] == 'real-i'
     assert f['激励视频聚合id'] == 'real-r'
@@ -122,6 +124,36 @@ def test_android_uid_suffix_and_su_zero_fallback():
     supplement_family_config(f, 'adb', '10001', runner=runner)
     assert f['插屏聚合id'] == 'real-i'
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize('stream', ['stdout', 'stderr'])
+def test_zero_exit_permission_diagnostics_continue_to_su_zero(stream):
+    calls = []
+    def runner(args, **kwargs):
+        calls.append(args)
+        if 'packages' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.example.game uid:10001\n')
+        if '0' in args:
+            return SimpleNamespace(returncode=0, stdout=config({'interstitial': {'real-i': {}}}))
+        error = 'run-as: package not debuggable: com.example.game' if 'run-as' in args else "su: invalid uid/gid '-c'"
+        return SimpleNamespace(returncode=0, stdout=error if stream == 'stdout' else '',
+                               stderr=error if stream == 'stderr' else '')
+    f = fields()
+    supplement_family_config(f, 'adb', '10001', runner=runner)
+    assert f['插屏聚合id'] == 'real-i'
+    assert len(calls) == 4
+
+
+def test_readable_invalid_xml_does_not_trigger_permission_fallback():
+    calls = []
+    def runner(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout='package:com.example.game uid:10001\n'
+                               if 'packages' in args else '<not-xml')
+    f = fields()
+    supplement_family_config(f, 'adb', '10001', runner=runner)
+    assert f['插屏聚合id'] == 'inter'
+    assert not any('su' in args for args in calls)
 
 
 def test_config_timeout_preserves_existing_fields():

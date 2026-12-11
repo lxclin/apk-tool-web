@@ -70,14 +70,14 @@ def test_slow_complete_negative_reaches_business_issue_after_bounded_retry():
     assert not result['fields'].get('_detection_environment_review')
 
 
-def test_incomplete_slow_negative_still_times_out():
+def test_incomplete_slow_negative_reports_detector_incomplete():
     now = [0]
     def extract():
         now[0] += 96
         return parse_autodetector_fields(report()[:-1])
     result = detect_aggregation_with_one_retry('com.example.game', extract,
         initial_wait_seconds=90, clock=lambda:now[0], wall_clock=lambda:now[0])
-    assert result['code'] == 'DETECTION_STAGE_TIMEOUT'
+    assert result['code'] == 'DETECTION_REPORT_INCOMPLETE'
 
 
 def test_gui_download_lookup_resolves_completed_key_only_result():

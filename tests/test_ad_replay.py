@@ -331,6 +331,20 @@ def test_load_and_show_requests_do_not_count_as_display():
     assert evaluator.states["interstitial"].displayed is False
 
 
+def test_native_max_display_updates_the_same_counter_as_the_success_verdict():
+    unit = '104f5c748cf73569'
+    evaluator = AdReplayEvaluator(ReplayExpectation.from_values('', unit, 'MAX聚合'))
+    line = (
+        '11-18 11:39:41.440 16103 16103 D AppLovinSdk: [MaxRewardedAd] '
+        f'MaxAdListener.onAdDisplayed(ad=MediatedAd{{adUnitId={unit}, format=REWARDED}})'
+    )
+    assert not evaluator.feed(line.replace('onAdDisplayed', 'showAd'))
+    assert evaluator.live_log_diagnostics['display_events'] == 0
+    assert evaluator.feed(line)
+    assert evaluator.result()['rewarded']['displayed']
+    assert evaluator.live_log_diagnostics['display_events'] == 1
+
+
 def test_matching_interstitial_display_success_completes_single_type():
     evaluator = AdReplayEvaluator(ReplayExpectation.from_values("inter-1", ""))
 
@@ -792,7 +806,8 @@ def test_high_volume_logcat_is_drained_before_success_is_evaluated(
     assert result["ok"] is True
     assert result["code"] == "AGGREGATION_REPLAY_SUCCESS"
     assert result["interstitial"]["displayed"] is True
-    runtime_monitor.return_value.reset.assert_called_once_with()
+    runtime_monitor.return_value.reset.assert_called_once()
+    assert isinstance(runtime_monitor.return_value.reset.call_args.kwargs['launch_started_at'], float)
     assert len(displayed) == 1
     assert "display_success" in displayed[0]
     dismiss_dialog.assert_called_once_with()
@@ -990,6 +1005,50 @@ def test_replay_reclaims_foreground_for_a_live_target(monkeypatch):
     assert focus.call_count == 1
     assert '已拉回目标应用继续监听' in ' '.join(progress)
     assert result['code'] == 'REPLAY_TIMEOUT'
+
+
+@pytest.mark.parametrize('scenario', ['persistent', 'transient', 'log_only'])
+def test_max_debugger_requires_consecutive_foreground_checks(monkeypatch, scenario):
+    import ad_replay
+
+    monkeypatch.setattr(ad_replay, 'FOREGROUND_WATCH_FIRST_CHECK_SECONDS', 0)
+    monkeypatch.setattr(ad_replay, 'FOREGROUND_WATCH_INTERVAL_SECONDS', 0)
+    monkeypatch.setattr(ad_replay, 'REPLAY_LOG_QUEUE_POLL_SECONDS', 0.001)
+    monkeypatch.setattr(ad_replay, 'REPLAY_TERMINAL_FAILURE_GRACE_SECONDS', 0)
+    process = Mock(stdout=io.StringIO(), poll=Mock(return_value=None))
+    monkeypatch.setattr(ad_replay, 'start_logcat_stream', Mock(return_value=process))
+    monkeypatch.setattr(ad_replay, 'stop_logcat_stream', Mock())
+    monkeypatch.setattr(ad_replay, 'force_stop_app', Mock(return_value=(True, 'ok')))
+    monkeypatch.setattr(ad_replay, 'PackageRuntimeMonitor', Mock(
+        return_value=Mock(poll=Mock(return_value={'ok': True}))))
+    monkeypatch.setattr(ad_replay.subprocess, 'run', Mock(return_value=SimpleNamespace(
+        returncode=0, stdout='', stderr='')))
+    reader = Mock()
+    monkeypatch.setattr(ad_replay, '_start_logcat_reader', reader)
+
+    def sample_focus():
+        if scenario == 'persistent' or (scenario == 'transient' and focus.call_count == 1):
+            return {'activity': ad_replay.MAX_DEBUGGER_ACTIVITY}
+        if focus.call_count == 2:
+            log_queue = reader.call_args.args[1]
+            if scenario == 'log_only':
+                log_queue.put('11-30 11:10:31.333 11251 11251 D [ZG:D]: ZGSDK.scheduledAds: '
+                              'start task failed: currentActivity is ad activity: '
+                              'com.applovin.mediation.MaxDebuggerActivity@ab12')
+            log_queue.put('ZGSDK.mediationEvent: {"status":"load_failed","platform":"MAX",'
+                          '"adUnitId":"abcdef0123456789","adType":"interstitial","errorCode":204}')
+        return {'activity': 'com.demo.MainActivity'}
+
+    focus = Mock(side_effect=sample_focus)
+    progress = []
+    result = run_ad_replay_check(
+        'com.demo', '10250', ReplayExpectation.from_values('abcdef0123456789', '', 'MAX聚合'),
+        restore_foreground_focus=focus,
+        on_progress=progress.append,
+    )
+    assert focus.call_count == 2
+    assert any('MAX 调试页' in message for message in progress)
+    assert result['code'] == (ad_replay.MAX_DEBUGGER_BLOCKED if scenario == 'persistent' else 'REPLAY_TIMEOUT')
 
 
 def test_replay_without_focus_watchdog_never_probes(monkeypatch):

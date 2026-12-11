@@ -25,7 +25,7 @@ def fields():
     return parse_autodetector_fields(['ZGSDK.AutoDetector: 最终判断: 未检测到主要聚合平台',
         'ZGSDK.AutoDetector: 额外信息: {AdMob应用ID='+APP+'}',
         'ZGSDK.AutoDetector: 初始页面Activity: com.example.Main',
-        'ZGSDK.AutoDetector: 归因平台: Adjust'])
+        'ZGSDK.AutoDetector: 归因平台: Adjust', 'ZGSDK.AutoDetector: 日志分析:'])
 
 
 def test_typed_enabled_config_excludes_native():

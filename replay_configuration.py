@@ -1,6 +1,7 @@
 """Observe fresh scheduler configuration drift; never adopt or submit new IDs."""
 import json
 import re
+import math
 
 from mediation_events import parse_mediation_event
 from ad_unit_validation import normalize_ad_unit_id
@@ -14,6 +15,7 @@ class ReplayConfiguration:
         self.expectation = expectation
         self.configs = {}
         self.requests = {}
+        self.delays = {}
 
     def observe(self, line):
         header = _HEADER.match(line)
@@ -37,6 +39,7 @@ class ReplayConfiguration:
                     or not isinstance(data.get('ad_units'), list)):
                 return
             units = {kind: set() for kind in self.expectation.required_types}
+            delays = {}
             for item in data['ad_units']:
                 if not isinstance(item, dict):
                     return
@@ -47,8 +50,14 @@ class ReplayConfiguration:
                 unit = normalize_ad_unit_id(item['id'])
                 if kind in units and unit:
                     units[kind].add(unit)
+                    delay = item.get('delayMillis')
+                    if (unit in self.expectation.ids_for(kind) and isinstance(delay, (int, float))
+                            and not isinstance(delay, bool) and math.isfinite(delay) and delay >= 0):
+                        delays[kind] = min(delays.get(kind, float('inf')), delay / 1000)
             self.configs[pid] = units
             self.configs = dict(list(self.configs.items())[-8:])
+            self.delays[pid] = delays
+            self.delays = dict(list(self.delays.items())[-8:])
         event = parse_mediation_event(line)
         if not event or event.get('status') != 'load_start':
             return
@@ -60,6 +69,14 @@ class ReplayConfiguration:
                 and isinstance(unit, str) and unit not in self.expectation.ids_for(kind)):
             self.requests[(pid, kind)] = unit
             self.requests = dict(list(self.requests.items())[-16:])
+
+    def with_startup_timing(self, result, main_pid):
+        delays = self.delays.get(str(main_pid))
+        if not delays:
+            return result
+        return dict(result, replay_startup_timing={
+            'pid': str(main_pid), 'source': 'current_process_scheduler_config',
+            'first_trigger_seconds_by_type': dict(delays)})
 
     def mismatch(self, result, main_pid, *, complete_only=False):
         """Caller pins main_pid to the current target process on the bound device.

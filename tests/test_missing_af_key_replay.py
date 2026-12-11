@@ -115,6 +115,58 @@ def test_success_requires_real_display_and_runs_submit_before_replay():
     assert app._automation_missing_af_key_trial_package==''
 
 
+@pytest.mark.parametrize(('code', 'expected_state'), [
+    ('AGGREGATION_REPLAY_SUCCESS', 'success'),
+    ('AGGREGATION_REPLAY_PARTIAL_SUCCESS', 'partial_success'),
+])
+def test_plain_success_comment_does_not_deduplicate_missing_key_annotation(code, expected_state):
+    from automation_adaptation import add_automation_comment_once
+    from daily_summary import DailyComment, classify_task_comments
+
+    client = Mock()
+    marker = f'【APK Tool 自动化适配：{code}】'
+    plain_comment = {'text': marker + '\n聚合适配完成'}
+    client.stories.get_stories_for_task.return_value = [plain_comment]
+    note = 'af_key为空，聚合回放成功'
+
+    assert add_automation_comment_once(client, 'task', code, note) is True
+    annotated_comment = client.stories.create_comment.call_args.args[1]
+    assert annotated_comment == marker + '\n' + note
+    outcome = classify_task_comments(PKG, [DailyComment(annotated_comment)])
+    assert outcome['aggregation_state'] == expected_state
+    assert outcome['aggregation_reason'] == ''
+
+    client.stories.get_stories_for_task.return_value = [plain_comment, {'text': annotated_comment}]
+    assert add_automation_comment_once(client, 'task', code, note) is False
+    client.stories.create_comment.assert_called_once()
+
+
+def test_candidate_replay_annotation_describes_unverified_source_and_is_deduplicated():
+    from af_key_validation import sanitize_detector_key
+    from automation_adaptation import add_automation_comment_once, missing_af_key_replay_success_note
+    from daily_summary import DailyComment, classify_task_comments
+
+    result = {'ok': True, 'interstitial': {'displayed': True}}
+    app = app_for(result)
+    app._automation_fields = sanitize_detector_key({**fields(), 'af_key': 'ExampleDeveloperKey'})
+    assert app._automation_try_missing_af_key_replay_sync({'code': 'AF_KEY_EMPTY'})
+    note = app._automation_fill_asana_sync.call_args.kwargs['terminal_note']
+    assert note == missing_af_key_replay_success_note(app._automation_fields)
+    assert '候选值未提交' in note and '聚合回放成功' in note
+    assert 'ExampleDeveloperKey' not in note
+
+    client = Mock()
+    code = 'AGGREGATION_REPLAY_SUCCESS'
+    marker = f'【APK Tool 自动化适配：{code}】'
+    client.stories.get_stories_for_task.return_value = [
+        {'text': marker + '\n' + missing_af_key_replay_success_note(fields())}]
+    assert add_automation_comment_once(client, 'task', code, note)
+    comment = client.stories.create_comment.call_args.args[1]
+    assert classify_task_comments(PKG, [DailyComment(comment)])['aggregation_state'] == 'success'
+    client.stories.get_stories_for_task.return_value.append({'text': comment})
+    assert not add_automation_comment_once(client, 'task', code, note)
+
+
 @pytest.mark.parametrize('result',[{'ok':False,'code':'REPLAY_TIMEOUT'},
     {'ok':True,'interstitial':{'loaded':True,'displayed':False}}])
 def test_failure_keeps_af_empty_and_preserves_backend_parameters(result):

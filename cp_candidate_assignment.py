@@ -6,12 +6,15 @@ import json
 import re
 import time
 import urllib.parse
+
+from backend_origin import backend_origin_headers
 from collections import defaultdict
 from typing import Any, Iterable
 
 import requests
 
 from auto_asana.main import fetch_cp_adapt_records
+from log_transport import redact_text
 from private_features import require_private_feature
 
 
@@ -515,7 +518,7 @@ def _derive_list_url(api_url: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
-def _headers(x_token: str, token: str) -> dict[str, str]:
+def _headers(x_token: str, token: str, api_url: str) -> dict[str, str]:
     if not str(x_token or "").strip():
         raise ValueError("缺少后台 X-Token")
     if not str(token or "").strip():
@@ -523,11 +526,28 @@ def _headers(x_token: str, token: str) -> dict[str, str]:
     return {
         "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json;charset=UTF-8",
-        "Origin": "http://data_center_web_internet.hongdinghe.cn",
-        "Referer": "http://data_center_web_internet.hongdinghe.cn/",
+        **backend_origin_headers(api_url),
         "X-Token": str(x_token).strip(),
         "token": str(token).strip(),
     }
+
+
+def _assignment_error_detail(response: Any, body: Any, headers: dict[str, str]) -> str:
+    details = []
+    if isinstance(body, dict):
+        code = body.get("code")
+        if type(code) is int:
+            details.append(f"业务码 {code}")
+        for key in ("data", "msg", "message"):
+            message = body.get(key)
+            if isinstance(message, str) and message.strip():
+                details.append(message)
+                break
+    request_id = response.headers.get("X-Request-Id") or response.headers.get("X-Trace-Id")
+    if isinstance(request_id, str) and re.fullmatch(r"[\w.:-]{1,128}", request_id):
+        details.append(f"请求 ID {request_id}")
+    detail = redact_text("，".join(details), (headers["X-Token"], headers["token"]))
+    return " ".join(detail.split())[:240]
 
 
 def assign_cp_candidate(
@@ -549,7 +569,7 @@ def assign_cp_candidate(
         raise ValueError("缺少包名")
     if not assignee:
         raise ValueError("缺少目标适配人员")
-    headers = _headers(x_token, token)
+    headers = _headers(x_token, token, api_url)
     http = session or requests.Session()
     response = http.post(
         _derive_submit_url(api_url),
@@ -561,10 +581,24 @@ def assign_cp_candidate(
         },
         timeout=max(10, min(int(timeout_seconds), 120)),
     )
-    response.raise_for_status()
-    body = response.json()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        detail = _assignment_error_detail(response, body, headers)
+        if detail:
+            raise RuntimeError(f"{exc}（{detail}）") from exc
+        raise
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise RuntimeError("分配接口响应不是 JSON") from exc
     if not isinstance(body, dict) or body.get("code") != 200:
-        raise RuntimeError("后台未接受适配人员修改请求")
+        detail = _assignment_error_detail(response, body, headers)
+        raise RuntimeError("后台未接受适配人员修改请求" + (f"（{detail}）" if detail else ""))
 
     list_response = http.post(
         _derive_list_url(api_url),
@@ -621,7 +655,7 @@ def _confirm_batch_assignments(
     for page in range(1, 101):
         response = session.post(
             _derive_list_url(api_url),
-            headers=_headers(x_token, token),
+            headers=_headers(x_token, token, api_url),
             json={
                 "is_adapted": "all",
                 "hide_remarked": False,

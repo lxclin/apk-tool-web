@@ -10,11 +10,17 @@
 
 | 环境变量 | 用途 |
 | --- | --- |
+| `APK_TOOL_WORK_DIR`、`APK_TOOL_CONFIG_PATH` | 本地适配目录和配置文件路径，可在界面配置 |
 | `ASANA_PAT` | Asana Personal Access Token |
 | `CP_ADAPT_TOKEN` | 适配后台固定 Token |
+| `CP_ADAPT_LIST_URL` | 适配后台列表接口，可在界面配置 |
+| `CP_ADAPT_WEB_ORIGIN` | 适配后台网页地址，用于后台跳转和请求来源 |
+| `CP_ADAPT_CACHE_CLEAR_URL` | A2 包缓存刷新接口，写入适配后台前需要配置 |
+| `APK_TOOL_SHEET_ID`、`APK_TOOL_SHEET_NAME` | Google Sheets 文件和工作表名称 |
+| `APK_TOOL_PROJECT_GID`、`APK_TOOL_WORKSPACE_GID`、`APK_TOOL_PARENT_TASK_GID` | Asana 项目、工作区和父任务标识 |
 | `APK_TOOL_SA_FILE` | Google Service Account JSON 文件路径 |
 
-请将凭证和本机运行配置保存在本地。
+请将部署参数和凭证保存在本地。修改环境变量后需重启对应进程。
 
 ## 适配与复检
 
@@ -49,17 +55,20 @@ python3 automation_diagnostics.py --days 7 --json
 
 ## 测试与打包
 
+首次构建时先运行 `./android/share-receiver/build.sh`，在本地生成 MAX Share 接收器 APK。脚本使用 Android SDK 和 JDK，可通过 `ANDROID_SDK_ROOT`、`ANDROID_BUILD_TOOLS`、`ANDROID_PLATFORM_JAR` 与 `JAVA_HOME` 指定安装位置。生成的 APK 和签名材料由 Git 忽略。
+
 ```bash
 python3 -m pytest tests auto_asana/test_sync.py -q
 python3 release_check.py
 ```
 
-macOS 窗口测试需要可用的图形会话。如果当前检出包含 `offline_regression.py`，可以运行 `python3 offline_regression.py -- tests auto_asana/test_sync.py -q`，在临时源码副本中隔离外部网络和真实 ADB，测试日志保存在 `diagnostics/`。发布预检检查版本清单、打包入口和 MAX Share 接收器等构建输入。
+macOS 窗口测试需要可用的图形会话。可以运行 `python3 offline_regression.py -- tests auto_asana/test_sync.py -q`，在临时源码副本中隔离外部网络和真实 ADB，测试日志保存在 `diagnostics/`。发布预检检查版本清单、打包入口和 MAX Share 接收器等构建输入。
 
 | 目标 | 打包入口 |
 | --- | --- |
 | 普通桌面版、Web 版、本地代理 | `APK Tool.spec`、`APK Tool Web.spec`、`ADB Proxy.spec` |
 | 标准版与内部版 | `./build_editions.sh` |
+| macOS 分发版 | `./build_distribution.sh` |
 | 带 ADB 的 macOS 本地代理 | `./build_proxy.sh` |
 
 PyInstaller 目标可通过 `pyinstaller "APK Tool.spec"` 等命令构建。打包输出位于 `build/` 和 `dist/`。内部功能的授权与版本说明见[权限控制](PERMISSION_CONTROL.md)。

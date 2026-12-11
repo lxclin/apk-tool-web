@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from gui import APKToolApp
 from auto_asana.main import AsanaPrecheckTask
+from batch_progress import BatchProgress
 
 
 def story(code):
@@ -74,12 +75,58 @@ def test_ordinary_task_still_runs_after_comment_read():
     a._automation_finish_report.assert_not_called()
 
 
+def test_saved_delisted_result_stops_an_old_queue_but_allows_selected_recheck():
+    a, task = app()
+    stories = a._automation_asana_client().stories
+    stories.get_stories_for_task.return_value = [
+        story('BACKEND_PACKAGE_NOT_FOUND'), story('THIRD_PARTY_CHECK_FAILED')]
+    assert not a._automation_task_blacklist_guard_sync('row', task)
+    a._automation_finish_report.assert_called_once()
+    assert a._automation_finish_report.call_args.args[:2] == ('skipped', 'BACKEND_PACKAGE_NOT_FOUND')
+    stories.create_comment.assert_not_called()
+
+    assert a._automation_task_blacklist_guard_sync('row', task, recheck_delisted=True)
+    assert a._automation_finish_report.call_count == 1
+
+
 def test_stop_never_starts_lookup_or_execution():
     a,t = app()
     a._automation_asana_client.reset_mock()
     a._automation_stop_event.set()
     assert not a._automation_task_blacklist_guard_sync('row',t)
     a._automation_asana_client.assert_not_called()
+
+
+def test_worker_preserves_asana_replay_success_over_stale_parameter_hold():
+    a, task = app()
+    stories = a._automation_asana_client().stories
+    stories.get_stories_for_task.return_value = [
+        story('DETECTION_REPORT_INCOMPLETE'), story('AGGREGATION_REPLAY_SUCCESS'),
+        story('DETECTION_SUPPLEMENT_FAILED'),
+    ]
+    operation = BatchProgress()
+    operation.add([('row', task)])
+    for _ in range(2):
+        operation.record_parameter_result(task.package_name, ('pixel', '103'),
+            'DETECTION_REPORT_INCOMPLETE', {'_detector_progress': {'phase': 'static_analysis'}})
+
+    with patch('gui.threading.Thread') as thread, patch('gui.get_installed_version_code') as version:
+        version.return_value = '103'
+        APKToolApp._automation_start_batch_queue(
+            a, [('row', task)], start_index=0, resume_stage='queued',
+            device_profile={'serial': 'pixel'}, operation=operation)
+        thread.call_args.kwargs['target']()
+
+    assert operation.counts()['succeeded'] == 1
+    assert not operation.has_parameter_hold(task.package_name)
+    a._automation_process_current_task_sync.assert_not_called()
+    a._automation_prepare_g99_task_sync.assert_not_called()
+    assert a._automation_finish_report.call_args.args[:2] == ('skipped', 'AGGREGATION_ALREADY_ADAPTED')
+    assert a._automation_finish_checkpoint_task.call_args.kwargs['success'] is True
+    assert any(call.args[1:] == (a._set_precheck_task_status, 'row', '聚合回放全部通过')
+               for call in a._safe_after.call_args_list)
+    stories.create_comment.assert_not_called()
+    assert a._automation_task_blacklist_guard_sync('row', task, recheck_delisted=True)
 
 
 @pytest.mark.parametrize('selected', [None, 'detect', 'submit', 'replay'])

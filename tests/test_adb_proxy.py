@@ -91,3 +91,87 @@ class TestCoreZygoteBuildCommand:
         joined = " ".join(cmd)
         assert "force-stop" in joined
         assert "pm clear" in joined
+
+
+@pytest.mark.parametrize('status,target,has_url,has_key', [
+    ('candidate', 'com.example.game', True, False),
+    ('verified', 'com.example.game', True, True),
+    ('verified', 'com.other.game', False, False),
+])
+def test_web_extraction_prefill_uses_package_bound_verified_af_key(monkeypatch, status, target, has_url, has_key):
+    import asyncio
+    import json
+    from urllib.parse import parse_qs, urlsplit
+
+    import adb_proxy
+    from af_key_validation import SDK_RUNTIME_KEY
+
+    package = 'com.example.game'
+    key = 'ExampleDeveloperKey'
+    fields = {'ok': True, '_detector_package': package, 'af_key': key, '_af_key_status': status}
+    if status == 'verified':
+        fields['_af_key_evidence'] = [{'package': package, 'source': SDK_RUNTIME_KEY, 'value': key}]
+
+    class Socket:
+        def __init__(self):
+            self.responses = []
+
+        async def __aiter__(self):
+            yield json.dumps({'type': 'extract_fields', 'package_name': target})
+
+        async def send(self, raw):
+            self.responses.append(json.loads(raw))
+
+    monkeypatch.setattr(adb_proxy, '_check_device', lambda: True)
+    monkeypatch.setattr(adb_proxy, '_extract_fields', lambda: fields)
+    monkeypatch.setattr(adb_proxy, '_stop_logcat', lambda: None)
+    ws = Socket()
+    asyncio.run(adb_proxy.handle_connection(ws))
+    result = next(item for item in ws.responses if item['type'] == 'extracted_fields')
+    assert result['af_key'] == key
+    assert result['_backend_af_key'] == (key if has_key else '')
+    assert bool(result.get('backend_prefill_url')) is has_url
+    if has_url:
+        query = parse_qs(urlsplit(result['backend_prefill_url']).fragment.partition('?')[2])
+        assert query['package_name'] == [target]
+        assert query.get('af_key') == ([key] if has_key else None)
+
+
+def test_web_attempts_installed_sdk_check_for_a_candidate_without_runtime_build(monkeypatch):
+    from unittest.mock import Mock
+    import adb_proxy
+
+    package = 'com.example.game'
+    key = 'ExampleDeveloperKey'
+    fields = {'ok': True, '_detector_package': package, 'af_key': key,
+              '_af_key_status': 'candidate', '_af_key_runtime_slots': [{'value': key}]}
+    supplement = Mock(return_value={**fields, '_af_key_status': 'verified'})
+    monkeypatch.setattr(adb_proxy, 'get_app_uid', lambda package: (True, '10123'))
+    monkeypatch.setattr(adb_proxy, 'supplement_af_key', supplement)
+    assert adb_proxy._web_af_key_fields(fields, package)['_backend_af_key'] == key
+    assert supplement.call_args.kwargs['expected_package'] == package
+    assert not adb_proxy._web_af_key_fields(fields, 'com.other.game')['_backend_af_key']
+    supplement.assert_called_once()
+
+
+def test_web_complete_report_without_candidate_uses_shared_af_supplement(monkeypatch):
+    from unittest.mock import Mock
+
+    import adb_proxy
+    from af_key_validation import apply_verified_key
+
+    package = 'com.example.game'
+    key = 'ExampleUnityDeveloperKey'
+    fields = {'ok': True, '_detector_package': package, '_autodetector_report_complete': True,
+              '归因平台': 'AppsFlyer', '_af_key_status': 'missing', 'af_key': ''}
+    supplement = Mock(return_value=apply_verified_key(fields, [
+        {'source': 'unity_android_config', 'package': package, 'value': key}]))
+    lookup_uid = Mock(return_value=(True, '10123'))
+    monkeypatch.setattr(adb_proxy, 'get_app_uid', lookup_uid)
+    monkeypatch.setattr(adb_proxy, 'supplement_af_key', supplement)
+    assert adb_proxy._web_af_key_fields(fields, package)['_backend_af_key'] == key
+    assert not adb_proxy._web_af_key_fields(fields, 'com.other.game')['_backend_af_key']
+    partial = dict(fields, _autodetector_report_complete=False)
+    assert not adb_proxy._web_af_key_fields(partial, package)['_backend_af_key']
+    lookup_uid.assert_called_once_with(package)
+    supplement.assert_called_once()

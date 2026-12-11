@@ -33,6 +33,24 @@ def can_retry_explicit(details):
             'SYSTEM_START_BLOCKED', 'SYSTEM_FORCE_STOP'})
 
 
+def confirmed_restart_after_timeout(details, package, serial):
+    """A command timeout is recoverable only with fresh owned system evidence."""
+    focus = details.get('foreground') or {}
+    pids = details.get('pids') or []
+    return bool(details.get('package_name') == package
+        and details.get('device_serial') == serial and serial
+        and details.get('device_state') == 'device' and not details.get('device_code')
+        and details.get('time_verified') is True
+        and details.get('status') not in {'cancelled', 'device_unavailable', 'invalid_package'}
+        and details.get('install_state') == 'installed'
+        and details.get('process_state') == 'running' and len(pids) == 1
+        and focus.get('status') == 'target_foreground' and focus.get('package') == package
+        and not (details.get('crash_evidence') or {}).get('crashed')
+        and any(row.get('tag') == 'am_proc_start'
+                and str(row.get('subject_pid')) == str(pids[0])
+                for row in details.get('system_events', [])))
+
+
 def apply_launch_diagnostics(detection, details):
     """Keep startup/transport observations separate from package verdicts."""
     fields = dict(detection.get('fields') or {})

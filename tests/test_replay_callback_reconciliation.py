@@ -157,6 +157,30 @@ def test_readonly_device_reconciliation_pins_device_and_verifies_configuration_t
     assert not any(any(t in c for t in ('force-stop','start','push','settings','clear')) for c in commands)
 
 
+@pytest.mark.parametrize('clock_format', ['precise', 'legacy', 'future_callback'])
+def test_snapshot_uses_device_time_after_log_read_with_subsecond_cutoff(monkeypatch, clock_format):
+    monkeypatch.setattr('replay_reconciliation.time.time', lambda: NOW + 0.4)
+    run, commands = device_runner()
+    last = event('display_success', seconds=60)
+    last = last.replace('.000 ', '.800 ' if clock_format == 'future_callback' else '.376 ', 1)
+    logs = chain()[:-1] + [last]
+
+    def read(cmd, **kwargs):
+        response = run(cmd, **kwargs)
+        if 'logcat' in cmd:
+            response.stdout = '\n'.join(logs)
+        elif cmd[-1] == '+%s.%N':
+            response.stdout = f'{NOW:.0f}.%N' if clock_format == 'legacy' else f'{NOW:.0f}.400000000'
+        return response
+
+    result = check_current_device_replay('adb', 'com.demo', 'app-one', '10001',
+        ReplayExpectation.from_values('unit-one', '', 'MAX'), runner=read)
+    assert bool(result and result['interstitial']['displayed']) is (clock_format != 'future_callback')
+    assert next(i for i, cmd in enumerate(commands) if 'logcat' in cmd) < next(
+        i for i, cmd in enumerate(commands) if cmd[-1] == '+%s.%N')
+    assert any(cmd[-1] == '+%s' for cmd in commands) is (clock_format == 'legacy')
+
+
 @pytest.mark.parametrize('options',[{'bad_config':True},{'config_change':True},{'pid_change':True},{'shared_uid':True},{'timeout':True}])
 def test_uncertain_device_or_configuration_never_updates_old_outcome(monkeypatch,options):
     monkeypatch.setattr('replay_reconciliation.time.time', lambda: NOW)

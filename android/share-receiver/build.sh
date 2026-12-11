@@ -2,7 +2,7 @@
 set -eu
 
 MODULE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-SDK_DIR=${ANDROID_SDK_ROOT:-/Users/a1506/Library/Android/sdk}
+SDK_DIR=${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}
 BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-$SDK_DIR/build-tools/36.1.0}
 PLATFORM_JAR=${ANDROID_PLATFORM_JAR:-$SDK_DIR/platforms/android-36.1/android.jar}
 JDK_HOME=${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}

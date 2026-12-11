@@ -2,6 +2,7 @@
 import re
 
 from host_admob_evidence import OWNER, UNIT
+from recognition_rules import AUTODETECTOR_ROUND_START
 
 PROVIDER = re.compile(
     r'^(?:INTERNAL:\s*)?(?:[\w.$]+:)?setMediationType\(mediationType:([\w.-]+)\)\s*$', re.I)
@@ -34,7 +35,7 @@ def reconcile_admob_parent(fields, lines, pid):
     if not pid or not fields.get('_autodetector_report_complete'):
         return fields
     start = next((i for i in range(len(lines)-1, -1, -1)
-                  if re.search(r'ZGSDK\.AutoDetector:\s*开始聚合平台检测', lines[i])), 0)
+                  if AUTODETECTOR_ROUND_START.search(lines[i])), 0)
     lines = lines[start:]
     rows = [(r, line) for line in lines if (r := OWNER.match(str(line))) and r[5] == str(pid)]
     owners = {m[1] for r, _ in rows if (m := re.fullmatch(

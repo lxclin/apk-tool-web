@@ -23,6 +23,36 @@ def fields():
             '_admob_config_app_id':APP,'最终判断':'','初始Activity':'com.example.app.Main','归因平台':'Adjust',
             '插屏聚合id':'','激励视频聚合id':'','_google_play_installs':10000000,'应用类型':'Native'}
 
+@pytest.mark.parametrize('case', ['matched', 'wrong_pid', 'ambiguous_suffix', 'disabled', 'wrong_publisher', 'loaded_only'])
+def test_cmp_remote_config_requires_current_unambiguous_load(case):
+    placements = {'splash': {
+        'interstitial': {'enabled': case != 'disabled', 'ad_unit_ids': [I]},
+        'native': {'enabled': True, 'ad_unit_ids': [R]},
+    }}
+    if case == 'ambiguous_suffix':
+        placements['splash']['interstitial']['ad_unit_ids'].append('ca-app-pub-1234567890123456/1111117890')
+    raw = body({'ads_remote_config': json.dumps({'global': {'enable_ads': True}, 'placements': placements})})
+    source = fields()
+    source.update(最终判断='AdMob聚合', _detector_pid='123')
+    if case != 'wrong_publisher':
+        source['_admob_config_app_id'] = I.split('/')[0] + '~1111111111'
+    pid = 124 if case == 'wrong_pid' else 123
+    lines = [
+        '11-10 17:45:01.000 123 456 I [ZG:I] : ZGSDK.AutoDetector: 开始聚合平台检测',
+        f'11-10 17:45:02.000 {pid} 456 D CmpInterstitial: loadStart placement=splash_interstitial adUnit=7890 index=0',
+        '11-10 17:45:03.000 123 456 I [ZG:I] : ZGSDK.AutoDetector: 最终判断: AdMob聚合',
+        f'11-10 17:45:04.000 {pid} 456 D CmpInterstitial: onAdLoaded placement=splash_interstitial adUnit=7890',
+    ]
+    if case == 'loaded_only':
+        lines.pop(1)
+    result = apply_firebase_candidates(source, parse_firebase_ad_config(raw),
+                                       package='com.example.app', path='cache', lines=lines)
+    assert result['插屏聚合id'] == (I if case == 'matched' else '')
+    assert result['激励视频聚合id'] == ''
+    if case == 'matched':
+        assert result['_firebase_ad_config']['groups']['admob'][0]['stage'] == 'load_verified'
+        assert result['_firebase_config_pending_validation']
+
 
 def test_candidate_map_does_not_require_same_publisher_or_treat_app_id_as_unit():
     p=parse_firebase_ad_config(body(config()))
@@ -34,6 +64,53 @@ def test_candidate_map_does_not_require_same_publisher_or_treat_app_id_as_unit()
     assert validate_backend_fields(f,'com.example.app',allow_missing_af_key=True)
     assert '配置候选(admob)' in format_aggregation_fields(f)
     assert empty_aggregation_download_note(f)==non_game_empty_backend_note(f)==''
+
+
+def test_explicit_interstitial_list_is_recovered_without_native_or_open_ad_ids():
+    config = {'int_ad': [I, R, I], 'native_ad': {'ad_id': [M]},
+              'open_ad': [MR], 'banner_ad': [APP]}
+    parsed = parse_firebase_ad_config(body({'new_ad_config': json.dumps(config)}))
+    rows = parsed['groups']['admob']
+    assert [(r['id'], r['type']) for r in rows] == [(I, 'interstitial'), (R, 'interstitial')]
+    assert all(r['stage'] == 'config_candidate' and r['placement'] == 'int_ad' for r in rows)
+    f = apply_firebase_candidates(fields(), parsed, package='com.example.app', path='fixture')
+    assert f['插屏聚合id'] == I + ', ' + R and not f['激励视频聚合id']
+    assert f['_firebase_config_pending_validation']
+    assert not build_aggregation_assessment(f)['auto_submit']
+
+
+@pytest.mark.parametrize('entries', [I, {}, [None], [1], [APP], ['ca-app-pub-3940256099942544/1234567890'],
+                                     [I + ',' + R], [I] * 33])
+def test_interstitial_list_rejects_invalid_shape_test_app_and_untyped_values(entries):
+    with pytest.raises(ValueError):
+        parse_firebase_ad_config(body({'new_ad_config': json.dumps({'int_ad': entries})}))
+
+
+@pytest.mark.parametrize('mapping', [[], None, {'native_ad': {'ad_id': [I]}}, {'int_ad': []}])
+def test_untyped_native_and_empty_config_never_supply_target_units(mapping):
+    if isinstance(mapping, dict):
+        assert not parse_firebase_ad_config(body({'new_ad_config': json.dumps(mapping)}))['groups']
+    else:
+        with pytest.raises(ValueError):
+            parse_firebase_ad_config(body({'new_ad_config': json.dumps(mapping)}))
+
+
+def test_extra_same_format_candidates_do_not_block_or_overwrite_existing_detector_ids():
+    f = fields(); f.update(最终判断='AdMob聚合（自动化检测确认）', 插屏聚合id=I,
+                           广告ID识别来源='runtime_native')
+    before = copy.deepcopy(f)
+    parsed = parse_firebase_ad_config(body({'new_ad_config': json.dumps({'int_ad': [I, R]})}))
+    found = apply_firebase_candidates(f, parsed, package='com.example.app', path='fixture')
+    assert f == before and found['插屏聚合id'] == I
+    assert found['广告ID识别来源'] == 'runtime_native'
+    assert not found.get('_firebase_config_pending_validation')
+    assert detection_field_issue(found) == detection_field_issue(before)
+    assert R in format_aggregation_fields(found)  # Still visible as unverified configuration.
+
+
+def test_default_only_interstitial_list_keeps_default_provenance():
+    parsed = parse_firebase_ad_config(body({}), body({'new_ad_config': json.dumps({'int_ad': [I]})}, 0))
+    assert parsed['groups']['admob'][0]['source'] == 'defaults'
 
 
 def test_defaults_are_effective_fallbacks_but_remote_false_overrides_true():

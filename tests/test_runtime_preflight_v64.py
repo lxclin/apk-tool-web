@@ -225,6 +225,18 @@ def test_stop_during_permission_recovery_never_taps(monkeypatch,when):
         assert not calls
 
 
+def test_permission_read_failure_records_stage_without_exporting_raw_error(monkeypatch):
+    import adb_pusher as adb
+    monkeypatch.setattr(adb, '_run_adb', Mock(return_value=SimpleNamespace(
+        returncode=0, stdout=dump())))
+    monkeypatch.setattr(adb, 'collect_device_ui_nodes', Mock(side_effect=OSError('private detail')))
+    result = adb.retry_owned_notification_permission(PACKAGE, '10001')
+    assert result['code'] == 'PERMISSION_RECOVERY_READ_FAILED'
+    assert result['stage'] == 'ui_snapshot'
+    assert result['error_type'] == 'OSError'
+    assert 'private detail' not in str(result)
+
+
 def test_snapshot_does_not_export_unit_session_or_raw_error():
     from automation_diagnostics import field_snapshot
     f=annotate_topon_load_mode(fields(),[event(),manual(),rejection(),timeout()],'1234')

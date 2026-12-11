@@ -66,7 +66,7 @@ def test_listener_verifies_current_main_pid_and_stops_without_rotating(monkeypat
         for text in chain():q.put(text)
     monkeypatch.setattr(ad_replay,'_start_logcat_reader',reader)
     monkeypatch.setattr(ad_replay.subprocess,'run',lambda *a,**k:SimpleNamespace(returncode=0,stdout='',stderr=''))
-    monitor=SimpleNamespace(reset=lambda:None,poll=lambda:{'ok':True},observe_log_line=lambda _:None)
+    monitor=SimpleNamespace(reset=lambda *, launch_started_at:None,poll=lambda:{'ok':True},observe_log_line=lambda _:None)
     monkeypatch.setattr(ad_replay,'PackageRuntimeMonitor',lambda *a,**k:monitor)
     monkeypatch.setattr(ad_replay,'current_budget',lambda:None)
     pid=Mock(return_value=main_pid);monkeypatch.setattr(ad_replay,'main_process_pid',pid)

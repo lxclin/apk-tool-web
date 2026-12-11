@@ -7,6 +7,7 @@ business rules.
 
 from __future__ import annotations
 import re
+from automation_errors import specific_review_status
 
 
 def google_login_screen(text: str) -> bool:
@@ -40,10 +41,11 @@ DEFERRED_INSTALL_CODES = frozenset(
 
 
 def resolve_download_outcome(result: dict, *, play_unavailable=False) -> dict:
-    """Only local unavailability plus all enabled fallback stores missing is terminal."""
+    """Apply the business outcome when every usable download route is exhausted."""
     install = result.get('install_result') or {}
     unavailable = play_unavailable or result.get('play_download_unavailable') is True
-    if not unavailable or install.get('ok') or install.get('code') != 'THIRD_PARTY_NOT_FOUND':
+    code = install.get('code')
+    if not unavailable or install.get('ok') or code != 'THIRD_PARTY_NOT_FOUND':
         return result
     checked = install.get('providers_checked') or ['aptoide', 'apkpure', 'apkcombo']
     labels = {'aptoide': 'Aptoide', 'apkpure': 'APKPure', 'apkcombo': 'APKCombo'}
@@ -51,8 +53,9 @@ def resolve_download_outcome(result: dict, *, play_unavailable=False) -> dict:
     disabled = install.get('providers_disabled') or {}
     excluded = ('；未检查渠道：' + '、'.join(labels.get(p, p) for p in disabled)
                 + '（自动兜底暂时停用）') if disabled else ''
+    detail = f'本机无法下载，当前可用渠道 {scope} 均确认无包{excluded}；全网无包，暂不适配'
     return {**result, 'code':'ALL_NETWORK_NO_PACKAGE', 'title':'全网无包',
-            'detail':f'本机无法下载，当前可用渠道 {scope} 均确认无包{excluded}；全网无包，暂不适配',
+            'detail':detail,
             'continue_adaptation':False, 'play_download_unavailable':True}
 
 
@@ -106,6 +109,8 @@ def precheck_comment_result(result: dict) -> dict:
     if launch_result and not launch_result.get("ok"):
         summary = str(launch_result.get("summary") or "").strip()
         detail = str(launch_result.get("message") or "应用启动预检失败")
+        if launch_result.get("code") == "APP_FOREGROUND_NOT_CONFIRMED":
+            detail = precheck_task_status(result) + "\n" + detail
         reason = str(launch_result.get("reason") or "").strip()
         rule_id = str(launch_result.get("rule_id") or "").strip()
         if reason:
@@ -164,6 +169,9 @@ def precheck_task_status(result: dict) -> str:
 
     launch_result = result.get("launch_result") or {}
     if launch_result:
+        if launch_result.get('code') == 'APP_FOREGROUND_NOT_CONFIRMED':
+            return specific_review_status('APP_FOREGROUND_NOT_CONFIRMED',
+                launch_result.get('message') or launch_result.get('detail'), launch_result.get('fields'))
         status = {
             "LAUNCH_OK": "启动正常",
             "APP_CRASHED": "包体闪退",
@@ -174,7 +182,6 @@ def precheck_task_status(result: dict) -> str:
             # package failure.
             "APP_EXITED": "启动待复检",
             "LAUNCH_FAILED": "启动失败",
-            "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
             "LOGIN_ENTRY_REVIEW": "登录入口待复检",
             "GOOGLE_LOGIN_REVIEW": "Google登录待人工确认",
         }.get(launch_result.get("code"), "启动异常")

@@ -1784,11 +1784,29 @@ class TestAsanaDateParent:
 
         assert result.gid == "parent-914"
         assert result.start_date == date(2026, 9, 14)
-        mock_client.tasks.search_tasks_for_workspace.assert_called_once_with(
-            "workspace-123",
-            text="2026.9.14-9.18",
-            opt_fields=["gid", "name", "parent.gid", "parent.name"],
-        )
+        assert [action.kwargs["text"] for action in
+                mock_client.tasks.search_tasks_for_workspace.call_args_list] == [
+            "2026.9.14-9.18", "聚合/动作适配",
+        ]
+
+    def test_weekly_parent_wins_over_monthly_parent_from_same_search_hit(self):
+        client = MagicMock()
+        weekly = {
+            "gid": "week", "name": "【2026.11.23-11.27】聚合/动作适配",
+            "parent": {"gid": "month", "name": "【A2适配】CP适配 & 巡检（26.11-12）"},
+        }
+        client.tasks.search_tasks_for_workspace.side_effect = [[weekly], [weekly]]
+        result = find_matching_adaptation_parent_task(client, date(2026, 11, 23))
+        assert result.gid == "week"
+
+    def test_broad_search_can_find_a_narrower_parent_than_the_full_week(self):
+        client = MagicMock()
+        client.tasks.search_tasks_for_workspace.side_effect = [
+            [{"gid": "week", "name": "【2026.11.23-11.27】聚合/动作适配"}],
+            [{"gid": "short", "name": "【2026.11.23-11.25】聚合/动作适配"}],
+        ]
+        result = find_matching_adaptation_parent_task(client, date(2026, 11, 24))
+        assert result.gid == "short"
 
     def test_missing_parent_fails_closed(self):
         mock_client = MagicMock()
@@ -1812,13 +1830,14 @@ class TestAsanaDateParent:
         result = find_matching_adaptation_parent_task(client, date(2026, 10, day))
         assert result.gid == "current"
 
-    def test_broad_search_rejects_multiple_current_parents(self):
+    def test_broad_search_rejects_parents_tied_for_narrowest_date_range(self):
         client = MagicMock()
         client.tasks.search_tasks_for_workspace.side_effect = [[], [
             {"gid": "a", "name": "【2026.10.8-10.10】聚合/动作适配"},
-            {"gid": "b", "name": "【2026.10.5-10.9】聚合/动作适配"},
+            {"gid": "b", "name": "【2026.10.7-10.9】聚合/动作适配"},
+            {"gid": "month", "name": "【A2适配】CP适配 & 巡检（26.10-11）"},
         ]]
-        with pytest.raises(RuntimeError, match="多个当期父表"):
+        with pytest.raises(RuntimeError, match="日期范围并列最窄"):
             find_matching_adaptation_parent_task(client, date(2026, 10, 9))
 
     def test_missing_current_parent_falls_back_to_latest_historical_parent(self):
@@ -1951,15 +1970,15 @@ class TestAsanaTasks:
 
         # 验证每次调用的参数包含 workspace、name、section membership
         expected_call_1 = {
-            "workspace": "1208177697797743",
+            "workspace": "1000000000000003",
             "name": "com.app.new1",
-            "parent": "1215490559662224",
+            "parent": "1000000000000004",
             "memberships": [{"project": "proj-123", "section": "section-456"}],
         }
         expected_call_2 = {
-            "workspace": "1208177697797743",
+            "workspace": "1000000000000003",
             "name": "com.app.new2",
-            "parent": "1215490559662224",
+            "parent": "1000000000000004",
             "memberships": [{"project": "proj-123", "section": "section-456"}],
         }
         mock_client.tasks.create_task.assert_any_call(expected_call_1)
@@ -1978,9 +1997,9 @@ class TestAsanaTasks:
         )
 
         mock_client.tasks.create_task.assert_called_once_with({
-            "workspace": "1208177697797743",
+            "workspace": "1000000000000003",
             "name": "聚合/动作适配com.app.alpha",
-            "parent": "1215490559662224",
+            "parent": "1000000000000004",
             "memberships": [{"project": "proj-123", "section": "section-456"}],
             "notes": "desc",
         })
@@ -2110,9 +2129,9 @@ class TestAsanaSyncIdempotency:
 
         # 断言：创建参数正确
         mock_client.tasks.create_task.assert_called_once_with({
-            "workspace": "1208177697797743",
+            "workspace": "1000000000000003",
             "name": "com.app.new",
-            "parent": "1215490559662224",
+            "parent": "1000000000000004",
             "memberships": [{"project": "proj-123", "section": "section-001"}],
         })
 
@@ -2166,7 +2185,12 @@ class TestAsanaSyncIdempotency:
         mock_client.sections.create_section_for_project.assert_called_once()
         mock_client.tasks.create_task.assert_called_once()
 
-    def test_migrates_unfinished_task_from_yesterday(self):
+    @pytest.mark.parametrize("outcome,should_migrate", [
+        ([], True),
+        (["BACKEND_PACKAGE_NOT_FOUND"], False),
+        (["BACKEND_PACKAGE_NOT_FOUND", "RECHECK_REQUESTED"], True),
+    ])
+    def test_migrates_unfinished_task_from_yesterday(self, outcome, should_migrate):
         """昨日未完成的同名任务移动到今日分组，不重复创建。"""
         mock_gs = MagicMock()
         mock_asana = MagicMock()
@@ -2190,6 +2214,10 @@ class TestAsanaSyncIdempotency:
                 "completed": False,
             }],
         ]
+        mock_asana.stories.get_stories_for_task.return_value = [
+            {"text": f"【APK Tool 自动化适配：{code}】", "resource_subtype": "comment_added"}
+            for code in outcome
+        ]
         configure_mock_adaptation_parent(mock_asana, date(2026, 8, 27))
 
         result = sync_packages(
@@ -2200,12 +2228,15 @@ class TestAsanaSyncIdempotency:
             today=date(2026, 8, 27),
         )
 
-        assert result["migrated_count"] == 1
-        assert result["migrated_gids"] == ["task-carryover"]
+        assert result["migrated_count"] == int(should_migrate)
+        assert result["migrated_gids"] == (["task-carryover"] if should_migrate else [])
         assert result["new_count"] == 0
-        mock_asana.sections.add_task_for_section.assert_called_once_with(
-            "section-today", "task-carryover"
-        )
+        if should_migrate:
+            mock_asana.sections.add_task_for_section.assert_called_once_with(
+                "section-today", "task-carryover"
+            )
+        else:
+            mock_asana.sections.add_task_for_section.assert_not_called()
         mock_asana.tasks.create_task.assert_not_called()
 
     def test_completed_task_from_yesterday_is_not_migrated(self):
@@ -2294,7 +2325,7 @@ class TestEndToEndSync:
 
         # -- 断言：仅创建 beta（带前缀），未重复创建 alpha --
         mock_asana.tasks.create_task.assert_called_once_with({
-            "workspace": "1208177697797743",
+            "workspace": "1000000000000003",
             "name": "聚合/动作适配com.app.beta",
             "parent": "parent-date",
             "memberships": [{"project": "proj-123", "section": "section-001"}],
@@ -2425,7 +2456,7 @@ class TestEndToEndSync:
             for call in calls
         )
         mock_asana.tasks.create_task.assert_called_once_with({
-            "workspace": "1208177697797743",
+            "workspace": "1000000000000003",
             "name": "聚合/动作适配com.app.alpha",
             "parent": "parent-date",
             "memberships": [{"project": "proj-123", "section": "section-001"}],

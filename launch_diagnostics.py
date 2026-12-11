@@ -97,6 +97,20 @@ def scoped_system_records(raw, package, *, lower, upper, verified):
     return records, crash
 
 
+def scoped_crash_evidence(raw, package, *, lower, upper):
+    """Time-filter first, then let crash_rules own Java/native/lifecycle blocks.
+
+    Keep complete DEBUG dumper blocks: the dumper PID is not the app PID and
+    its package declaration and signal/backtrace may be separate records.
+    """
+    rows = [m for line in str(raw).splitlines() if (m := EPOCH_LINE.match(line))
+            and lower <= float(m[1]) <= upper]
+    normalized = '\n'.join(
+        f"{datetime.fromtimestamp(float(m[1])).strftime('%m-%d %H:%M:%S.%f')[:-3]} "
+        f"{m[2]} {m[3]} {m[4]} {m[5].strip()}: {m[6]}" for m in rows)
+    return classify_crash_log(normalized, package)
+
+
 def scoped_startup_evidence(raw, package, *, lower, upper, verified, known_pids=()):
     """Use only the current launch and independently identified target PIDs."""
     if not verified:
@@ -259,7 +273,15 @@ def collect_launch_failure_diagnostics(adb, package, *, started_at=None, attempt
     active_attempts = [a for a in result['launch_attempts'] if a.get('started_at_unix', 0) >= (started_at or host_now)]
     findings = {f for a in active_attempts for f in a.get('findings', [])}
     system = '\n'.join(e['message'] for e in result['system_events']) if verified else ''
-    if result['process_state'] == 'running':
+    from permission_recovery import COMPONENT as PERMISSION_COMPONENT
+    focus = result.get('foreground') or {}
+    active_permission_prompt = (focus.get('status') == 'other_foreground'
+        and re.fullmatch(PERMISSION_COMPONENT, f"{focus.get('package', '')}/{focus.get('activity', '')}"))
+    if (result['process_state'] == 'running' and active_permission_prompt
+            and not result.get('crash_evidence', {}).get('crashed')):
+        result.update(reason_code='SYSTEM_DIALOG_FOREGROUND',
+                      reason='目标进程已运行，系统权限页面占用前台；弹窗归属需另行核验')
+    elif result['process_state'] == 'running':
         result.update(reason_code='PROCESS_NOW_RUNNING', reason='诊断时目标进程已存在，启动结果需复检')
     elif result.get('crash_evidence', {}).get('crashed'):
         result.update(reason_code='TARGET_CRASH_CONFIRMED', reason='本轮系统日志确认目标包崩溃')

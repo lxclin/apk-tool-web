@@ -27,17 +27,31 @@ def complete():
             '_autodetector_report_complete': True}
 
 
-def test_incomplete_polls_read_first_and_every_thirty_seconds_without_caching_fields():
+@pytest.mark.parametrize('marker', ['开始聚合平台检测', '开始自动化聚合平台检测'])
+def test_incomplete_polls_read_first_and_every_thirty_seconds_without_caching_fields(marker):
     now = [0]
     cadence = SupplementCadence(clock=lambda: now[0])
     reads = []
     for moment in range(0, 91, 5):
         now[0] = moment
         fields = {'最终判断': ''}
-        if cadence.should_read(fields, [START], scope=SCOPE):
+        if cadence.should_read(fields, [START.replace('开始聚合平台检测', marker)], scope=SCOPE):
             reads.append(moment)
         assert fields == {'最终判断': ''}
     assert reads == [0, 30, 60, 90]
+
+
+def test_completed_report_checks_once_then_periodically_and_on_changed_parameters():
+    now = [0]
+    cadence = SupplementCadence(clock=lambda: now[0])
+    fields = complete()
+    assert cadence.should_read(fields, [START], scope=SCOPE)
+    now[0] = 5
+    assert not cadence.should_read(fields, [START], scope=SCOPE)
+    fields['af_key'] = 'changed-source-candidate'
+    assert cadence.should_read(fields, [START], scope=SCOPE)
+    now[0] = 35
+    assert cadence.should_read(fields, [START], scope=SCOPE)
 
 
 @pytest.mark.parametrize('field', [
@@ -98,7 +112,7 @@ def test_extractor_defers_all_device_helpers_but_still_reads_and_parses_logcat()
     assert all(not p.called for p in probes)
     assert result['_supplement_cadence_deferred']
     assert result['_device_supplements_deferred']
-    assert detection_field_issue(result)[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+    assert detection_field_issue(result)[0] == 'DETECTION_REPORT_INCOMPLETE'
 
 
 def test_bound_serial_applies_to_logcat_and_supplement_runner():
@@ -226,7 +240,7 @@ def test_gui_only_throttles_verified_active_task_and_final_read_bypasses_it():
         APKToolApp._automation_extract_logcat_fields(app, force_supplements=True)
     assert [x[0] for x in observed] == [True, False, None]
     assert all(x[1] == 'serial-1' for x in observed)
-    assert 0 < observed[2][2] <= 10
+    assert 10 < observed[2][2] <= 12
 
 
 def test_gui_unhealthy_archive_does_not_enable_cadence():

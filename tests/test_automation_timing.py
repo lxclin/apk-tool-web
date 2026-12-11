@@ -122,6 +122,39 @@ def test_detection_review_blocks_writes_and_survives_refresh(code, status):
     assert status in RESETTABLE_PRECHECK_STATUSES
 
 
+def test_desktop_timeout_exposes_admob_candidates_and_missing_attribution():
+    from gui import APKToolApp
+
+    app = object.__new__(APKToolApp)
+    app._safe_after = lambda _delay, callback, *args: callback(*args)
+    app._automation_set_status = Mock()
+    app._automation_finish_report = Mock()
+    app._automation_log = Mock()
+    app._automation_precheck_item_id = 'row'
+    app._set_precheck_task_status = Mock()
+    app._automation_current_task_gid = lambda: ''
+    app._automation_current_package_name = lambda: 'com.demo.reader'
+    ids = ['ca-app-pub-7014177804865160/1566632996',
+           'ca-app-pub-7014177804865160/2391082665']
+    result = detection_review({
+        '最终判断': 'AdMob聚合（目标包聚合配置候选，待验证）',
+        '插屏聚合id': ', '.join(ids),
+        '归因平台': '未找到',
+        '_admob_prefs_pending_validation': True,
+        '_admob_prefs_app_id': 'ca-app-pub-7014177804865160~7858114224',
+    }, 'DETECTION_STAGE_TIMEOUT', '首次检测超出预算')
+
+    assert app._automation_complete_detection_review_sync(result) is False
+    app._automation_set_status.assert_called_once_with(
+        '检测超时待复检 · AdMob 候选待验证 · 归因未确认 · af_key 未提取', '#ef6c00')
+    app._set_precheck_task_status.assert_called_once_with('row', '检测超时待复检')
+    outcome, code, message = app._automation_finish_report.call_args.args
+    assert (outcome, code) == ('needs_review', 'DETECTION_STAGE_TIMEOUT')
+    assert 'AdMob 插屏候选（2 个）' in message
+    assert all(ad_id in message for ad_id in ids)
+    assert 'AdMob App ID：ca-app-pub-7014177804865160~7858114224' in message
+
+
 def command_app():
     from gui import APKToolApp
     app = object.__new__(APKToolApp)

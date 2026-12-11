@@ -785,7 +785,7 @@ select.form-input {
         <div class="form-group"><span class="form-label">包名</span><input class="form-input mono" id="automationPackage"></div>
         <div class="form-group"><span class="form-label">UP2 appid</span><input class="form-input mono" id="automationAppId"></div>
         <div class="form-group"><span class="form-label">回放监听（秒）</span><input class="form-input" type="number" id="automationTimeout" min="10" max="600" value="300"></div>
-        <div class="form-group"><span class="form-label">后台列表接口</span><input class="form-input mono" id="automationApiUrl" value="http://8.131.54.114/admin/gd_web/overseas/cp_adapt/list"></div>
+        <div class="form-group"><span class="form-label">后台列表接口</span><input class="form-input mono" id="automationApiUrl" placeholder="请输入适配后台列表接口地址"></div>
         <div class="form-group"><span class="form-label">后台 X-Token</span><input class="form-input mono" type="password" id="automationXToken" placeholder="当前登录会话 token"></div>
         <div class="form-group"><span class="form-label">后台固定 token</span><input class="form-input mono" type="password" id="automationFixedToken" placeholder="固定 token"></div>
         <div class="form-group"><span class="form-label">适配人员</span><input class="form-input mono" id="automationUserName" value="rain"></div>
@@ -977,7 +977,7 @@ select.form-input {
         <h2>本地 APK 安装</h2>
       </div>
       <div class="form-inline gap-sm">
-        <input class="form-input mono flex-1" type="text" id="apkFilePath" placeholder="输入本机 APK 文件路径，如 /Users/xxx/app.apk">
+        <input class="form-input mono flex-1" type="text" id="apkFilePath" placeholder="输入本机 APK 文件路径，如 /path/to/app.apk">
         <button class="btn btn-primary" onclick="installLocalApk()">安装本地 APK</button>
       </div>
     </div>
@@ -1068,8 +1068,6 @@ const apkUrlEl=$('apkUrl');
 const footerDot=$('footerDot'),statusText=$('statusText'),statusExtra=$('statusExtra');
 const opButtons = document.querySelectorAll('#btnPush,#btnZygote,#btnUid,#btnClear,#btnStop,#btnOpen,#btnPlayStore');
 
-cfgPathEl.value = '/Users/a1506/Documents/test/适配动作与聚合参数获取_260518/config.json';
-workDirEl.value = '/Users/a1506/Documents/test/适配动作与聚合参数获取_260518';
 
 // ═══════════════════════════════════════════════════════════════════
 // TABS
@@ -2101,18 +2099,6 @@ function automationCleanDetectedValue(value) {
   return missing.has(cleaned.toLowerCase()) ? '' : cleaned;
 }
 
-function automationGetAfKey(data) {
-  const direct = automationCleanDetectedValue((data || {}).af_key);
-  if (direct) return direct;
-  for (const sdk of ((data || {})['SDK列表'] || [])) {
-    if (String(sdk['名称'] || '').replace(/\s/g, '').toLowerCase() === 'appsflyer') {
-      const key = automationCleanDetectedValue(sdk.key);
-      if (key) return key;
-    }
-  }
-  return '';
-}
-
 function automationGetAdId(data, fieldName) {
   const value = automationCleanDetectedValue((data || {})[fieldName]);
   const values = value.split(/[,，\s]+/).map(automationCleanDetectedValue).filter(Boolean);
@@ -2141,8 +2127,8 @@ function automationDetectionIssue(data) {
     const display = automationCleanDetectedValue((data || {})['归因平台']) || '未知';
     return {code:'UNSUPPORTED_ATTRIBUTION', message:display + '归因，暂不适配'};
   }
-  if (attribution.includes('appsflyer') && !automationGetAfKey(data)) {
-    return {code:'AF_KEY_EMPTY', message:'af_key为空，再次确认'};
+  if (attribution.includes('appsflyer') && !data._backend_af_key) {
+    return {code:'AF_KEY_EMPTY', message:data._af_key_note || 'af_key为空，再次确认'};
   }
   if (!automationGetAdId(data, '插屏聚合id') && !automationGetAdId(data, '激励视频聚合id')) {
     return {code:'AD_IDS_EMPTY', message:'插屏聚合id和激励视频聚合id均为空，再次确认'};
@@ -2164,6 +2150,7 @@ function renderAutomationFields(data, assessment=null) {
   for (const sdk of (data['SDK列表'] || [])) {
     lines.push((sdk['名称'] || '未知') + ' SDK Key:' + (sdk['key'] || ''));
   }
+  if (data._af_key_note) lines.push('af_key说明:' + data._af_key_note);
   lines.push('应用类型:' + (data['应用类型'] || ''));
   lines.push('激励视频聚合id:' + (data['激励视频聚合id'] || ''));
   lines.push('插屏聚合id:' + (data['插屏聚合id'] || ''));
@@ -2423,7 +2410,7 @@ function copyDailySummary() {
 // INIT
 // ═══════════════════════════════════════════════════════════════════
 
-$('precheckProjectGid').value = localStorage.getItem('apkToolPrecheckProjectGid') || '1215092379542969';
+$('precheckProjectGid').value = localStorage.getItem('apkToolPrecheckProjectGid') || '1000000000000002';
 $('automationApiUrl').value = localStorage.getItem('apkToolAutomationApiUrl') || $('automationApiUrl').value;
 $('automationUserName').value = localStorage.getItem('apkToolAutomationUserName') || 'rain';
 $('automationApiUrl').addEventListener('change', () => localStorage.setItem('apkToolAutomationApiUrl', $('automationApiUrl').value.trim()));
@@ -2458,7 +2445,7 @@ connect();
 
 function extractFields() {
   setBtns(false);
-  send({type: 'extract_fields'});
+  send({type: 'extract_fields', package_name: ($('pkgName').value || '').trim()});
   setTimeout(() => setBtns(true), 5000); // 超时恢复
 }
 
@@ -2476,16 +2463,17 @@ function showFieldModal(data) {
     ['激励视频聚合id', data['激励视频聚合id']],
     ['插屏聚合id', data['插屏聚合id']],
     ['归因平台', data['归因平台']],
-    ['af_key', data['af_key']],
+    ['af_key', data._backend_af_key],
     ['TradPlus APP ID', data['TradPlus APP ID']],
     ['TradPlus SDK版本', data['TradPlus SDK版本']],
   ];
+  if (data._af_key_note) fields.push(['af_key说明', data._af_key_note]);
 
   let html = '';
   for (const [label, value] of fields) {
     const key = label.replace(/\s/g, '');
     _fieldValues[key] = value || '';
-    const val = value || '<span class="field-missing">未提取到</span>';
+    const val = value ? esc(value) : '<span class="field-missing">未提取到</span>';
     html += '<tr><td>' + esc(label) + '</td><td>' + val + (value ? ' <span class="field-copy" onclick="copyFieldByKey(\'' + key + '\',this)">复制</span>' : '') + '</td></tr>';
   }
 
@@ -2531,63 +2519,12 @@ function openBackendUrl() {
   if (!_fieldData) return;
   const pkg = ($('pkgName').value || '').trim();
   if (!pkg) { cErr('请先在「配置」中填写包名'); return; }
-
-  const params = { change: '1', package_name: pkg };
-
-  const missingValues = new Set(['未找到','未提取到','未知','无','-','n/a','na','none','null','undefined','unknown']);
-  const cleanParam = value => {
-    const cleaned = String(value || '').trim();
-    return missingValues.has(cleaned.toLowerCase()) ? '' : cleaned;
-  };
-  const firstCsvValue = value => cleanParam(String(value || '').split(',', 1)[0]);
-
-  // 最终判断 → 聚合平台（映射到下拉框合法值）
-  const final = cleanParam(_fieldData['最终判断']);
-  const pm = final.match(/^([A-Za-z_ ]+)/);
-  if (pm) {
-    const raw = pm[1].toLowerCase().replace(/[^a-z0-9]/g, '');
-    const platformMap = {
-      max:'max', applovin:'max', applovinmax:'max',
-      iron:'iron_source', ironsource:'iron_source',
-      admob:'admob', googleadmob:'admob',
-      topon:'topon', anythink:'topon',
-      fyber:'fyber', digitalturbine:'fyber',
-      level:'level_play', levelplay:'level_play', tradplus:'tradplus'
-    };
-    if (platformMap[raw]) params.aggr_platform = platformMap[raw];
+  if (!_fieldData.backend_prefill_url || _fieldData.backend_prefill_package !== pkg) {
+    cErr('请使用最新版代理重新提取当前包的参数');
+    return;
   }
-
-  // 直接映射
-  const map = {
-    '归因平台': 'attribution_platform',
-    '初始Activity': 'activity_main_page',
-    'af_key': 'af_key'
-  };
-  for (const [k, v] of Object.entries(map)) {
-    const value = cleanParam(_fieldData[k]);
-    if (value) params[v] = value;
-  }
-
-  const singleValueMap = {
-    '插屏聚合id': 'aggr_chaping_id',
-    '激励视频聚合id': 'aggr_jilishipin_id'
-  };
-  for (const [k, v] of Object.entries(singleValueMap)) {
-    const value = automationGetAdId(_fieldData, k);
-    if (value) params[v] = value;
-  }
-
-  // AppLovin SDK Key
-  (sdkList = _fieldData['SDK列表'] || []).forEach(sdk => {
-    const key = cleanParam(sdk['key']);
-    if (sdk['名称'] === 'AppLovin' && key) {
-      params.manual_applovin_sdk_key = key;
-    }
-  });
-
-  const qs = Object.entries(params).map(([k,v]) => encodeURIComponent(k)+'='+encodeURIComponent(v)).join('&');
-  window.open('http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt?' + qs, '_blank');
-  cOk('已在浏览器打开后台页面，请确认后提交');
+  window.open(_fieldData.backend_prefill_url, '_blank');
+  cOk(_fieldData._af_key_note || '已在浏览器打开后台页面，请确认后提交');
 }
 
 function copyAllFields() {
@@ -2609,7 +2546,8 @@ function copyAllFields() {
   lines.push('激励视频聚合id:' + (_fieldData['激励视频聚合id'] || ''));
   lines.push('插屏聚合id:' + (_fieldData['插屏聚合id'] || ''));
   lines.push('归因平台:' + (_fieldData['归因平台'] || ''));
-  lines.push('af_key:' + (_fieldData['af_key'] || ''));
+  lines.push('af_key:' + (_fieldData._backend_af_key || ''));
+  if (_fieldData._af_key_note) lines.push('af_key说明:' + _fieldData._af_key_note);
   navigator.clipboard.writeText(lines.join('\n')).then(() => {
     cOk('已复制全部字段');
   }).catch(() => cErr('复制失败'));

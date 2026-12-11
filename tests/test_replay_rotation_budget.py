@@ -48,6 +48,37 @@ def test_three_rounds_stop_without_submitting_fourth_round_and_preserve_candidat
     assert a._automation_fields['插屏聚合id']=='b'
 
 
+def test_replay_pauses_before_submitting_next_candidate():
+    a = app([])
+    a._automation_pause_event = Event()
+
+    def replay(**_):
+        a._automation_pause_event.set()
+        return result('no_fill')
+
+    def wait():
+        a._automation_submit_backend_sync.assert_not_called()
+        a._automation_replay_sync.assert_called_once()
+        a._automation_stop_event.set()
+        return False
+
+    a._automation_replay_sync.side_effect = replay
+    a._automation_wait_if_paused = Mock(side_effect=wait)
+    outcome = a._automation_replay_with_id_rotation_sync()
+    assert outcome['code'] == 'REPLAY_CANCELLED'
+    a._automation_wait_if_paused.assert_called_once()
+
+
+def test_max_diagnostics_survive_later_empty_rounds_without_changing_verdict():
+    first = result(max_load_diagnostics=[{'pid': '123', 'ad_unit_id': 'a'}],
+                   max_scheduler_blocks=[{'pid': '123', 'count': 3}])
+    a = app([first, result(), result()])
+    r = a._automation_replay_with_id_rotation_sync()
+    assert not r['ok'] and r['code'] == BUDGET_REVIEW
+    assert r['max_load_diagnostics'] == [{'pid': '123', 'ad_unit_id': 'a', 'round': 1}]
+    assert r['max_scheduler_blocks'] == [{'pid': '123', 'count': 3, 'round': 1}]
+
+
 def test_six_minute_shared_budget_counts_slow_calls_not_only_sleep():
     budget=Budget()
     a=app([])

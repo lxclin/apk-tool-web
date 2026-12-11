@@ -83,6 +83,16 @@ def _report(package, status, code, minute, *, fields=None, events=None):
     }
 
 
+def test_disconnected_cleanup_is_grouped_under_device_failure():
+    event = {'stage': 'process_cleanup', 'data': {'status': 'failed',
+             'details': {'reason': 'adb: no devices/emulators found'}}}
+    report = _report('com.demo', 'interrupted', 'CLASH_VPN_DEVICE_UNAVAILABLE', 1,
+                     events=[event])
+    assert [row['code'] for row in analyze_reports([report])['findings']] == ['DEVICE_UNAVAILABLE']
+    report['result_code'] = 'AGGREGATION_REPLAY_SUCCESS'
+    assert [row['code'] for row in analyze_reports([report])['findings']] == ['PROCESS_CLEANUP_FAILED']
+
+
 def test_field_and_replay_snapshots_omit_keys_ids_and_logs():
     fields = {
         "最终判断": "MAX聚合",

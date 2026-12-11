@@ -36,6 +36,66 @@ def max_fields():
     return {'最终判断': 'MAX聚合', '初始Activity': 'com.demo.MainActivity', '归因平台': 'Adjust'}
 
 
+def max_duplicate_report():
+    return ['10-16 09:00:00.100 123 123 I [ZG:I] : ZGSDK.AutoDetector: ' + text for text in (
+        '开始聚合平台检测...', '最终判断: MAX聚合（强关系证据确认）', '包名: com.demo',
+        '初始页面Activity: com.demo.MainActivity', '归因平台: Adjust', 'AppLovin SDK Key: test-key',
+        f'插屏广告单元ID列表: [{INTER}]', f'激励视频广告单元ID列表: [{REWARD}, {INTER}]', '日志分析:',
+    )]
+
+
+def max_typed_event(unit, ad_format, *, event='mediated_ad_displayed', pid=123, tag='AppLovinSdk'):
+    return (f'10-16 09:00:08.100 {pid} {pid} I {tag}: [HealthEventsReporter] Reporting '
+            f'{event} with extra parameters collection [{{ad_unit_id={unit}, ad_format={ad_format}}}]')
+
+
+def test_same_round_native_max_display_removes_only_the_wrong_duplicate():
+    fields = parse_autodetector_fields(max_duplicate_report() + [
+        max_typed_event(INTER, 'INTER'),
+        max_typed_event('ffffffffffffffff', 'REWARDED'),
+    ])
+    assert fields['插屏聚合id'] == INTER
+    assert fields['激励视频聚合id'] == REWARD
+    assert fields['_max_ad_unit_format_correction']['original']['激励视频聚合id'] == f'{REWARD}, {INTER}'
+    assert detection_field_issue(fields) is None
+
+
+@pytest.mark.parametrize('case', ['matched', 'other_unit', 'wrong_order', 'conflicting_load'])
+def test_native_max_load_only_corrects_duplicate_after_matching_request(case):
+    request = max_typed_event(INTER if case != 'other_unit' else REWARD, 'INTER', event='mediated_ad_requested')
+    loaded = max_typed_event(INTER, 'INTER', event='mediated_ad_load_success')
+    events = [loaded, request] if case == 'wrong_order' else [request, loaded]
+    if case == 'conflicting_load':
+        events.append(max_typed_event(INTER, 'REWARDED', event='mediated_ad_load_success'))
+    fields = parse_autodetector_fields(max_duplicate_report() + events)
+    if case == 'matched':
+        assert fields['插屏聚合id'] == INTER
+        assert fields['激励视频聚合id'] == REWARD
+        assert fields['_max_ad_unit_format_correction']['units'][0]['event'] == 'load_success'
+        assert detection_field_issue(fields) is None
+    else:
+        assert detection_field_issue(fields)[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+
+
+@pytest.mark.parametrize('case', ['foreign_pid', 'request_only', 'native_conflict', 'before_round', 'copied_tag'])
+def test_max_duplicate_remains_blocked_without_unique_native_success(case):
+    report = max_duplicate_report()
+    inter = max_typed_event(INTER, 'INTER')
+    if case == 'foreign_pid':
+        logs = report + [max_typed_event(INTER, 'INTER', pid=321)]
+    elif case == 'request_only':
+        logs = report + [max_typed_event(INTER, 'INTER', event='mediated_ad_requested')]
+    elif case == 'native_conflict':
+        logs = report + [inter, max_typed_event(INTER, 'REWARDED', event='mediated_ad_requested')]
+    elif case == 'before_round':
+        logs = [inter] + report
+    else:
+        logs = report + [max_typed_event(INTER, 'INTER', tag='OtherLog: AppLovinSdk')]
+    fields = parse_autodetector_fields(logs)
+    assert not fields.get('_max_ad_unit_format_correction')
+    assert detection_field_issue(fields)[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+
+
 def test_max_candidate_supplements_missing_format_and_blocks_auto_submit():
     fields = max_fields()
     fields['插屏聚合id'] = 'ffffffffffffffff'

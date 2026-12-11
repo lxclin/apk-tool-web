@@ -134,6 +134,37 @@ def device_runner(database, *, shared_uid=False, fail_reads=False, bad_index=Fal
     return run, calls
 
 
+@pytest.mark.parametrize(('primary', 'backup', 'expected'), [
+    (pack([]), pack([]), 'SUSPECTED_WHITE_PACKAGE'),
+    (pack([]), snapshot(), 'AGGREGATION_RESULT_INCOMPLETE'),
+    (pack([]), b'corrupt', 'AGGREGATION_RESULT_INCOMPLETE'),
+    (b'corrupt', pack([]), 'AGGREGATION_RESULT_INCOMPLETE'),
+    (pack([('otherAppnreward1_PL_SY', strategy(1), 6)]), pack([]), 'AGGREGATION_RESULT_INCOMPLETE'),
+])
+def test_only_confirmed_empty_strategy_copies_reach_low_install_rule(database, primary, backup, expected):
+    from automation_adaptation import detection_field_issue
+
+    default_run, _ = device_runner(database)
+
+    def run(args, **kwargs):
+        suffix = args[-1][-4:]
+        if suffix in {'.kva', '.kvb'}:
+            return SimpleNamespace(returncode=0, stdout=primary if suffix == '.kva' else backup)
+        return default_run(args, **kwargs)
+
+    result = fields()
+    result.update({'最终判断': '', '_autodetector_report_complete': True,
+                   '_autodetector_final_verdict': '未检测到主要聚合平台',
+                   '_topon_config_candidate': True, '_topon_sdk_candidate': True,
+                   '_google_play_installs': 1000})
+    supplement_topon_config(result, 'adb', '10001', runner=run)
+    assert detection_field_issue(result)[0] == expected
+    if expected == 'SUSPECTED_WHITE_PACKAGE':
+        assert detection_field_issue(dict(result, _google_play_installs=180000))[0] == 'AGGREGATION_TYPE_EMPTY'
+        assert detection_field_issue(dict(result, _topon_init_call_detected=True))[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+        assert detection_field_issue(dict(result, _autodetector_report_complete=False))[0] == 'DETECTION_REPORT_INCOMPLETE'
+
+
 def test_dispatch_submission_and_exact_id_replay_pipeline(database):
     run, calls = device_runner(database)
     f = fields()
@@ -254,6 +285,7 @@ def unknown_fields(config=True):
         'ZGSDK.AutoDetector: 激励视频聚合id: video',
         'ZGSDK.AutoDetector: 插屏聚合id: inter',
         'ZGSDK.AutoDetector: 归因平台: [AppsFlyer, Adjust]',
+        'ZGSDK.AutoDetector: 日志分析:',
     ])
 
 
@@ -352,6 +384,7 @@ def init_only_fields():
         'ZGSDK.AutoDetector: 初始页面Activity: com.example.Main',
         'ZGSDK.AutoDetector: 应用类型: Flutter',
         'ZGSDK.AutoDetector: 归因平台: [AppsFlyer, Adjust]',
+        'ZGSDK.AutoDetector: 日志分析:',
     ])
 
 

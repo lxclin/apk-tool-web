@@ -1,5 +1,14 @@
 # APK Tool 迭代总结
 
+## 2026-12-11 v109 公开更新
+
+- 设备选择固定到当前 ADB 目标，执行与日志监听期间保护设备绑定。监听结束后释放设备选择，并在阻塞切换时说明当前操作。
+- 补齐 AppsFlyer Key 的 APK 资源、封装初始化和 Unity 配置来源核验，已核验值用于后台表单预填及接口提交。
+- 补充 MAX、AdMob 和 LevelPlay 广告位识别，覆盖晚到的 MAX 列表、AdMob Protobuf 配置和 LevelPlay Unity 配置。双平台参数均通过核验时，按规则进行 MAX、TopOn 候选试播和后台恢复。
+- 将真机展示、后台配置回读和 Asana 同步进度分别记录。手动复测支持补验当前任务的展示，已验证结果可补同步；批次续跑保留累计进度。
+- 公开源码默认通过环境变量配置后台地址及任务同步信息。配置方式见[使用与维护指南](USAGE.md)。
+- 离线全量回归 4437 项通过、16 项跳过。公开夹具脱敏后，相关识别与后台配置回归 84 项通过。发布预检通过。
+
 更新时间：2026-11-03
 
 当前源码规则：`2026-11-03-applovin-key-static-v78`。近期修改需重启工具生效，未重新打包。按各轮记录区分离线验证、GUI回归与真实手机展示，不把兼容环境成功视为所有环境通过。
@@ -1523,7 +1532,7 @@ Google Play 页面预检
 #### 1. 后台跳转 URL 格式调整
 
 - 后台 URL 已调整为 hash 路由格式：
-  `http://data_center_web_internet.hongdinghe.cn/#/CpAdaptManage/CpAdapt?...`
+  `https://adaptation.example.test/#/CpAdaptManage/CpAdapt?...`
 - 跳转参数包含 `change=1`、`package_name`、`aggr_platform`、`aggr_chaping_id`、`aggr_jilishipin_id` 等字段。
 - 插屏聚合 ID 和激励视频聚合 ID 跳转时只取首个值，避免后台不支持多值导致识别失败。
 - “一键复制全部”仍保留全部提取值，不受跳转单值规则影响。

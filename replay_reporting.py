@@ -6,7 +6,41 @@ import re
 from datetime import datetime
 
 from mediation_events import parse_mediation_event
+from max_replay_diagnostics import NATIVE_LOADED_CALLBACK_TIMEOUT
 from replay_callbacks import parse_unified_callback
+
+FULL_REPLAY_LABEL = '聚合回放全部通过'
+PARTIAL_REPLAY_LABEL = '聚合回放部分通过'
+
+
+def replay_success_label(result):
+    return PARTIAL_REPLAY_LABEL if result.get('partial_success') else FULL_REPLAY_LABEL
+
+
+def sdk_failure_message(value):
+    """Keep a bounded, single-line SDK explanation suitable for reports."""
+    from launch_diagnostics import safe_line
+    if not isinstance(value, str):
+        return ''
+    return safe_line(re.sub(r'[\x00-\x1f\x7f]', ' ', value[:4096])).strip()
+
+
+def replay_failure_detail(state):
+    """Describe a final target failure, never a previous failure during retry."""
+    if state.get('displayed') or state.get('request_in_flight') or state.get('last_request_status') in {
+            'load_start', 'load_success', 'display_start', 'display_success'}:
+        return ''
+    if state.get('load_callback_diagnosis') == NATIVE_LOADED_CALLBACK_TIMEOUT:
+        return 'MAX SDK 已加载，回放插件等待加载成功回调超时'
+    reason = sdk_failure_message(state.get('last_failure_reason'))
+    if not reason:
+        return ''
+    stage = {'load_failed': '加载失败', 'display_failed': '展示失败',
+             'mediation_call_failed': '调用失败'}.get(state.get('last_failure_status'), '广告失败')
+    platform = sdk_failure_message(state.get('last_failure_platform'))
+    code = sdk_failure_message(str(state.get('last_failure_code') or ''))
+    identity = ' '.join(s for s in (platform, 'code=' + code if code else '') if s)
+    return f'{stage}（{identity + "：" if identity else ""}{reason}）'
 
 HEADER = re.compile(r'^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+(\d+)\s+\d+\s+[VDIWEF]\s')
 

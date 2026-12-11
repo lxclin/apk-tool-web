@@ -175,7 +175,7 @@ def test_gui_uses_existing_review_outcome_and_keeps_history_in_asana(failed_writ
     assert app._automation_complete_detection_review_sync(result) is False
     app._automation_fill_asana_sync.assert_called_once()
     args = app._automation_comment_review.call_args.args
-    assert args[0] == REVIEW_CODE and args[2] == '自动化检测异常'
+    assert args[0] == REVIEW_CODE and args[2] == '复检广告ID缺失'
     assert '历史候选插屏聚合id（不自动回填）' in args[1]
     assert 'private-sdk-key' not in args[1]
 

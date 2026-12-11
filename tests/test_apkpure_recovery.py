@@ -1,9 +1,12 @@
 import io
+import json
+from pathlib import Path
+import ssl
 import urllib.error
 import zipfile
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from unittest.mock import Mock
 
 import pytest
@@ -59,6 +62,97 @@ def test_404_tries_apk_after_xapk_and_accepts_exact_package():
     assert "/XAPK/" in fetch.call_args_list[0].args[0].full_url
     assert "/APK/" in fetch.call_args_list[1].args[0].full_url
     assert install.call_args.kwargs["expected_package"] == "com.example.game"
+
+
+def test_tls_eof_recovers_same_format_and_still_checks_package_identity():
+    eof = urllib.error.URLError(ssl.SSLEOFError("EOF"))
+
+    def alternate(request, path, cancelled):
+        assert "/b/XAPK/" in request.full_url
+        Path(path).write_bytes(artifact().getvalue())
+        return True
+
+    with patch("apkpure_recovery.urllib.request.urlopen", side_effect=eof) as fetch, \
+         patch("apkpure_recovery._fetch_apkpure_with_alternate_dns", side_effect=alternate), \
+         patch("apkpure_recovery.extract_package_name_from_artifact", return_value="com.other.game") as identity, \
+         patch("apkpure_recovery.push_apk_with_acceptance") as install:
+        result = download_and_install_apkpure("com.example.game")
+    fetch.assert_called_once()
+    identity.assert_called_once()
+    install.assert_not_called()
+    assert "包名核验失败" in result["message"]
+
+
+def test_alternate_dns_changes_only_the_file_host_and_rotates_after_tls_failure():
+    from apkpure_recovery import _fetch_apkpure_with_alternate_dns
+
+    dns = io.BytesIO(json.dumps({"Answer": [
+        {"type": 1, "data": "127.0.0.1"},
+        {"type": 1, "data": "43.175.79.234"},
+        {"type": 1, "data": "43.175.186.87"},
+    ]}).encode())
+    attempts = []
+    for code, status in [(35, b"000"), (0, b"200")]:
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.returncode = proc.poll.return_value = code
+        proc.communicate.return_value = status, None
+        attempts.append(proc)
+    request = urllib.request.Request("https://d.apkpure.net/b/XAPK/com.example.game?version=latest")
+    with patch("apkpure_recovery.urllib.request.urlopen", return_value=dns), \
+         patch("apkpure_recovery.shutil.which", return_value="/usr/bin/curl"), \
+         patch("apkpure_recovery.subprocess.Popen", side_effect=attempts) as run:
+        assert _fetch_apkpure_with_alternate_dns(request, "/unused/artifact", None)
+    commands = [call.args[0] for call in run.call_args_list]
+    assert [cmd[cmd.index("--resolve") + 1] for cmd in commands] == [
+        "data.winudf.com:443:43.175.79.234", "data.winudf.com:443:43.175.186.87",
+    ]
+    assert all("-q" in cmd and "-k" not in cmd and "--insecure" not in cmd for cmd in commands)
+    assert float(commands[0][commands[0].index("--max-time") + 1]) > 480
+
+
+@pytest.mark.parametrize("resume_etag", ['"same-file"', '"changed-file"'])
+def test_alternate_dns_resumes_only_matching_partial_download(tmp_path, resume_etag):
+    from apkpure_recovery import _fetch_apkpure_with_alternate_dns
+
+    dns = io.BytesIO(json.dumps({"Answer": [
+        {"type": 1, "data": "43.175.79.234"},
+        {"type": 1, "data": "43.175.186.87"},
+    ]}).encode())
+    path = tmp_path / "package.xapk"
+    request = urllib.request.Request("https://d.apkpure.net/b/XAPK/com.example.game?version=latest")
+
+    def start(command, **kwargs):
+        headers = Path(command[command.index("--dump-header") + 1])
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        if not path.exists():
+            path.write_bytes(b"PK123")
+            headers.write_bytes(b'HTTP/2 302\r\n\r\nHTTP/2 200\r\nETag: "same-file"\r\nContent-Length: 10\r\n\r\n')
+            proc.returncode = 18
+            proc.communicate.return_value = b"200", None
+        else:
+            assert command[command.index("--continue-at") + 1] == "5"
+            assert 'If-Range: "same-file"' in command
+            with path.open("ab") as f:
+                f.write(b"45678")
+            headers.write_bytes(
+                f"HTTP/2 206\r\nETag: {resume_etag}\r\nContent-Range: bytes 5-9/10\r\n\r\n".encode()
+            )
+            proc.returncode = 0
+            proc.communicate.return_value = b"206", None
+        proc.poll.return_value = proc.returncode
+        return proc
+
+    with patch("apkpure_recovery.urllib.request.urlopen", return_value=dns), \
+         patch("apkpure_recovery.shutil.which", return_value="/usr/bin/curl"), \
+         patch("apkpure_recovery.subprocess.Popen", side_effect=start):
+        if resume_etag == '"same-file"':
+            assert _fetch_apkpure_with_alternate_dns(request, path, None)
+            assert path.read_bytes() == b"PK12345678"
+        else:
+            with pytest.raises(urllib.error.URLError, match="续传响应与原文件不一致"):
+                _fetch_apkpure_with_alternate_dns(request, path, None)
 
 
 def test_challenge_preserves_review_status_and_comment():

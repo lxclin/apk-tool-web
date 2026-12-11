@@ -12,6 +12,7 @@ DETECTION_MESSAGE = '聚合类型和广告ID未取得，检测期间存在广告
 LINE = re.compile(r'^(\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+\d+\s+([VDIWEF])\s+(\[[^\]\r\n]+\]|[^:\r\n]+?)\s*:\s*(.*)$')
 INIT_CALLBACK = re.compile(r'^[\w.$<>]+:OnSdkInitializationCompleted\(LevelPlayConfiguration\)$')
 MODULE_PATH = re.compile(r'^ClassLoader referenced unknown path: /data/user_de/\d+/com\.google\.android\.gms/app_chimera/m/[\w-]+/dl-Ads[\w.-]+\.apk$')
+CHIMERA_MODULE_FAILED = re.compile(r'^Failed to load code for module FileApk\(/data/user_de/\d+/com\.google\.android\.gms/app_chimera/m/[\w-]+/dl-Ads[\w.-]+\.apk\)$')
 MAX_NOT_READY = re.compile(r'^\[MaxUnityPlugin\] \[MaxUnityPlugin\] ERROR: Failed to execute (?:IsRewardedAdReady|IsInterstitialReady)\(\) - please ensure the AppLovin MAX Unity Plugin has been initialized by calling ')
 
 
@@ -26,26 +27,56 @@ def record(line):
     return stamp, m[3], m[4], m[5].strip(), m[6]
 
 
-def empty_detection_evidence(lines, pid):
+def detector_mediation_setup_failed(lines, pid):
+    """Recognize an aborted scheduler invocation in one detector process."""
+    started = shown = None
+    failed = False
+    for line in lines:
+        if not any(tag in line for tag in ('ZGSDK.scheduledAds:', 'ZGSDK.mediationEvent:')):
+            continue
+        row = record(line)
+        if not row or row[1] != str(pid) or not row[3].startswith('[ZG:'):
+            continue
+        at, _, level, _, body = row
+        callback = parse_mediation_event(line) or parse_unified_callback(line)
+        if callback and callback.get('status') in {
+            'load_start', 'sdk_request_observed', 'load_failed', 'load_success',
+            'display_start', 'display_success', 'display_failed', 'rewarded', 'revenue', 'closed',
+        }:
+            return False
+        if body == 'ZGSDK.scheduledAds: startTask':
+            started, shown, failed = at, None, False
+        elif body == 'ZGSDK.scheduledAds: startShowAd' and started is not None:
+            shown = at
+        elif (body == 'ZGSDK.scheduledAds: start task failed: adMediation = null'
+              and level == 'E' and shown is not None and started <= shown <= at <= started + 90):
+            failed = True
+    return failed
+
+
+def empty_detection_evidence(lines, pid, *, allow_incomplete=False):
     """Use only the latest detector round supplied by the caller, same PID."""
     if not pid: return {}
     module_path_at = module_failed_at = None
     module_pairs = 0
     failures = set()
-    end = None
+    end = last_observed = None
     for line in lines:
         # Cheap prefilter for noisy SDKs; parse only meaningful fixed tags.
-        if not any(s in line for s in ('AppLovinSdk', ' System ', 'DynamiteLoaderV2Impl', 'ZGSDK.AutoDetector:', 'ZGSDK.mediationEvent:')):
+        if not any(s in line for s in ('AppLovinSdk', ' System ', 'ChimeraApkLoader', 'DynamiteLoaderV2Impl', 'ZGSDK.AutoDetector:', 'ZGSDK.mediationEvent:')):
             continue
         r = record(line)
         if not r or r[1] != str(pid): continue
         at, _, level, tag, body = r
+        last_observed = at
         event = parse_mediation_event(line)
         if (event and str(event.get('platform', '')).upper() == 'ADMOB'
                 and event.get('status') in {'load_success', 'display_success', 'rewarded'}):
             module_path_at = module_failed_at = None
             module_pairs = 0
         if tag == 'System' and MODULE_PATH.fullmatch(body): module_path_at = at
+        elif allow_incomplete and tag == 'ChimeraApkLoader' and level == 'E' and CHIMERA_MODULE_FAILED.fullmatch(body):
+            module_path_at = at
         elif tag == 'DynamiteLoaderV2Impl' and body == 'Failed to create module context.':
             if module_path_at is not None and 0 <= at - module_path_at <= 5:
                 module_pairs += 1; module_failed_at = at
@@ -54,6 +85,7 @@ def empty_detection_evidence(lines, pid):
         elif body.startswith('ZGSDK.AutoDetector:') and ('最终判断:' in body or '最终判断：' in body):
             end = at
     result = {}
+    if end is None and allow_incomplete: end = last_observed
     if end is None: return result
     if module_pairs and module_failed_at is not None and 0 <= end - module_failed_at <= 90:
         result['admob_module_load_failed'] = {'pid': str(pid), 'paired_errors': module_pairs}

@@ -123,7 +123,7 @@ def fake_listener(monkeypatch, verdict='AdMob聚合', *, pid='42', queued_displa
     monkeypatch.setattr(ad_replay, 'start_logcat_stream', lambda *a: proc)
     close = Mock(); monkeypatch.setattr(ad_replay, 'stop_logcat_stream', close)
     monkeypatch.setattr(ad_replay.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout='', stderr=''))
-    monitor = SimpleNamespace(reset=lambda: None, poll=lambda: {'ok': True}, observe_log_line=lambda _: None)
+    monitor = SimpleNamespace(reset=lambda *, launch_started_at: None, poll=lambda: {'ok': True}, observe_log_line=lambda _: None)
     monkeypatch.setattr(ad_replay, 'PackageRuntimeMonitor', lambda *a, **kw: monitor)
     probe = Mock(return_value=pid); monkeypatch.setattr(ad_replay, 'main_process_pid', probe)
     ex = ReplayExpectation.from_values('unit', '', verdict)

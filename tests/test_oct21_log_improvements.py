@@ -53,7 +53,8 @@ def test_runtime_monitor_routes_injection_crash_to_review():
     monitor = adb_pusher.PackageRuntimeMonitor(PKG)
     with patch.object(monitor, '_poll_anr', return_value=None), \
          patch('adb_pusher._is_app_process_running', return_value=False), \
-         patch('adb_pusher._read_crash_logcat', return_value=crash()):
+         patch('adb_pusher._current_launch_crash_evidence',
+               return_value=classify_crash_log(crash(), PKG)):
         result = monitor.poll()
     assert result['code'] == 'INJECTION_NETWORK_REVIEW' and result['crashed']
 

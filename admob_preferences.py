@@ -11,8 +11,31 @@ EMPTY = {'', '未检测到主要聚合平台', '未检测到聚合平台', '未�
 PB_NAME = 'files/datastore/google_mobile_ads_app_settings.pb'
 
 
+def admob_preference_candidate_rows(fields):
+    """Display retained candidates that are absent from the regular fields."""
+    if not fields.get('_admob_prefs_pending_validation'):
+        return []
+    cached = fields.get('_admob_prefs_ad_units') or {}
+    return [(label, ', '.join(cached[field])) for field, label in (
+        ('插屏聚合id', 'AdMob 插屏候选'), ('激励视频聚合id', 'AdMob 激励视频候选'),
+    ) if cached.get(field) and not fields.get(field)]
+
+
+def _has_gma_networks(strategy):
+    """Recognize the per-unit GMA network schema, not arbitrary config text."""
+    networks = strategy.get('ad_networks') if isinstance(strategy, dict) else None
+    return isinstance(networks, list) and any(
+        isinstance(network, dict) and any(
+            isinstance(network.get(key), list) and any(
+                isinstance(name, str) and re.fullmatch(
+                    r'com\.google\.(?:ads\.mediation|android\.gms\.ads\.mediation)\.[\w.$]+', name)
+                for name in network[key])
+            for key in ('adapters', 'rtb_adapters'))
+        for network in networks)
+
+
 def _units_from_settings(body, expected_app_id, gate):
-    """gate='networks'（admob.xml）用 mediation_config.ad_networks；gate='adapter'（pb）只认非空 adapter_settings。"""
+    """XML uses network config; PB accepts either supported per-unit schema."""
     if not isinstance(body, dict):
         raise ValueError('AdMob 配置不是对象')
     app_id = body.get('app_id', '')
@@ -24,6 +47,7 @@ def _units_from_settings(body, expected_app_id, gate):
         raise ValueError('AdMob 广告位配置格式无效')
     result = {'插屏聚合id': [], '激励视频聚合id': []}
     seen = {}
+    evidence = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -31,13 +55,19 @@ def _units_from_settings(body, expected_app_id, gate):
         if row.get('is_mediation') is not True:
             continue
         if gate == 'adapter':
-            # pb 存在不代表 AdMob 是聚合层：只有每个广告位自带非空 adapter_settings 才算。
             networks = row.get('adapter_settings')
+            sources = []
+            if isinstance(networks, list) and any(isinstance(n, dict) and n for n in networks):
+                sources.append('adapter_settings')
+            if _has_gma_networks(row.get('mediation_config')):
+                sources.append('mediation_config.ad_networks')
+            if not sources:
+                continue
         else:
             strategy = row.get('mediation_config')
             networks = strategy.get('ad_networks') if isinstance(strategy, dict) else None
-        if not isinstance(networks, list) or not any(isinstance(n, dict) and n for n in networks):
-            continue
+            if not isinstance(networks, list) or not any(isinstance(n, dict) and n for n in networks):
+                continue
         unit = row.get('ad_unit_id', '')
         match = UNIT_ID.fullmatch(unit) if isinstance(unit, str) else None
         if not match or match[1] != app[1]:
@@ -49,9 +79,14 @@ def _units_from_settings(body, expected_app_id, gate):
         field = {'interstitial': '插屏聚合id', 'rewarded': '激励视频聚合id', 'rewarded_video': '激励视频聚合id'}.get(kind)
         if field and unit not in result[field]:
             result[field].append(unit)
+        if field and gate == 'adapter':
+            evidence[unit] = sorted(set(evidence.get(unit, []) + sources))
     if sum(map(len, result.values())) > 32:
         raise ValueError('AdMob 广告位数量超过限制')
-    return {'app_id': app_id, 'ad_units': result}
+    parsed = {'app_id': app_id, 'ad_units': result}
+    if gate == 'adapter':
+        parsed['ad_unit_evidence'] = evidence
+    return parsed
 
 
 def parse_admob_preferences(raw, expected_app_id=''):
@@ -138,6 +173,16 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
         r = runner([adb, *args], capture_output=True, text=not binary, timeout=min(2, budget))
         if r.returncode:
             raise ValueError('AdMob 配置不可读')
+        # Some su wrappers return zero even when head could not open a file.
+        # Only a concrete read error permits fallback; malformed XML does not.
+        output = r.stdout.decode('utf-8', errors='replace') if isinstance(r.stdout, bytes) else r.stdout
+        # adb exec-out can also hide run-as/su's nonzero child exit status.
+        # These command diagnostics are not readable XML/PB configurations.
+        if (('run-as' in args and (output or '').startswith('run-as:'))
+                or ('su' in args and re.match(r'^(?:[^\r\n]*?sh: )?su:', output or ''))):
+            raise ValueError('AdMob 配置不可读')
+        if re.match(r'^head: [^\r\n]*(?:No such file or directory|Permission denied)', output or ''):
+            raise ValueError('AdMob 配置不可读')
         return r.stdout
     try:
         rows = re.findall(r'^package:([\w]+(?:\.[\w]+)+)(?: uid:(\d+))?[ \t]*$', run(['shell', 'pm', 'list', 'packages', '--uid', str(uid)]), re.M)
@@ -145,6 +190,8 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
         if len(packages) != 1:
             raise ValueError('UID 未唯一对应包名')
         package = packages[0]
+        if fields.get('_detector_package') not in (None, '', package):
+            raise ValueError('AdMob 配置的 UID 与检测包名不一致')
         base = f'/data/user/{int(uid)//100000}/{package}'
         path = f'{base}/shared_prefs/admob.xml'
         pb_path = f'{base}/{PB_NAME}'
@@ -177,11 +224,14 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
         if parsed is None:
             raise ValueError('配置不可读')
         ids = parsed['ad_units']
-        marker_note = '聚合策略非空' if source == 'admob.xml' else 'adapter_settings 非空'
+        used_sources = sorted({item for sources in parsed.get('ad_unit_evidence', {}).values() for item in sources})
+        marker_note = ('聚合策略非空' if source == 'admob.xml' else
+                       ' / '.join(used_sources or ['adapter_settings']) + ' 非空')
         if not any(ids.values()):
             fields['_admob_prefs_read'] = f'未找到带聚合标记和{marker_note}的插屏/激励配置'
             return fields
         fields['_admob_prefs_candidate'] = True
+        fields['_admob_prefs_package'] = package
         fields['_admob_prefs_app_id'] = parsed['app_id']
         fields['_admob_prefs_ad_units'] = ids
         fields['_admob_prefs_read'] = f'目标包广告位 is_mediation=true，且{marker_note}'
@@ -201,7 +251,8 @@ def supplement_admob_preferences(fields, adb, uid, *, runner=subprocess.run):
                 }
                 if source == 'pb':
                     detail['path'] = pb_path
-                    detail['source'] = 'google_mobile_ads_app_settings.pb: is_mediation + adapter_settings + format'
+                    unit_sources = sorted({item for unit in values for item in parsed['ad_unit_evidence'].get(unit, [])})
+                    detail['source'] = 'google_mobile_ads_app_settings.pb: is_mediation + ' + ' / '.join(unit_sources) + ' + format'
                     for key in ('cache_ttl_sec', 'fetched_at_ms'):
                         if parsed.get(key) is not None:
                             detail[key] = parsed[key]

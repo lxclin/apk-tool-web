@@ -1,0 +1,31 @@
+{
+  "app_id": "ca-app-pub-1111222233334401~1000000004",
+  "ad_unit_id_settings": [
+    {
+      "ad_unit_id": "ca-app-pub-1111222233334401/1000000002",
+      "format": "app_open_ad",
+      "is_mediation": true,
+      "mediation_config": {"ad_networks": [
+        {"adapters": ["com.google.ads.mediation.admob.AdMobAdapter"]}
+      ]}
+    },
+    {
+      "ad_unit_id": "ca-app-pub-1111222233334401/1000000001",
+      "format": "rewarded",
+      "is_mediation": true,
+      "mediation_config": {"ad_networks": [
+        {"adapters": ["com.google.ads.mediation.admob.AdMobAdapter"]},
+        {"rtb_adapters": ["com.google.ads.mediation.applovin.AppLovinMediationAdapter"]}
+      ]}
+    },
+    {
+      "ad_unit_id": "ca-app-pub-1111222233334401/1000000003",
+      "format": "interstitial",
+      "is_mediation": true,
+      "mediation_config": {"ad_networks": [
+        {"adapters": ["com.google.ads.mediation.customevent.CustomEventAdapter"]},
+        {"rtb_adapters": ["com.google.ads.mediation.unity.UnityMediationAdapter"]}
+      ]}
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,7 +9,7 @@ import pytest
 
 from automation_checkpoint import new_batch_checkpoint
 from batch_progress import BatchProgress
-from pending_batch import load_latest_operation, unfinished_tasks
+from pending_batch import load_latest_operation, restore_recent_parameter_holds, unfinished_tasks
 from gui import APKToolApp
 
 
@@ -93,6 +94,35 @@ def test_unrelated_new_batch_does_not_mask_matching_history(tmp_path):
     other = BatchProgress(); other.add([('x', task('com.other.app', 'other'))])
     save(tmp_path, other, 'new', 200)
     assert load_latest_operation(tmp_path, tasks).id == op.id
+
+
+def test_fresh_batch_inherits_recent_hold_for_same_task_device_and_version(tmp_path):
+    previous, tasks = operation()
+    target = tasks[1][1]
+    code = 'DETECTION_REPORT_INCOMPLETE'
+    for _ in range(2):
+        previous.record_parameter_result(target.package_name, ('serial', '5'), code,
+                                         {'_detector_progress': {'phase': 'smart_log_analysis'}})
+    previous.record(target, 'needs_review', '待人工检查')
+    save(tmp_path, previous, 'older', 100)
+    now = datetime.now(timezone.utc)
+    fresh = BatchProgress()
+    fresh.add(tasks)
+    restore_recent_parameter_holds(fresh, tmp_path, tasks, now=now)
+    assert fresh.parameter_hold(target.package_name, ('serial', '5')) == code
+    assert not fresh.parameter_hold(target.package_name, ('serial', '6'))
+    assert not fresh.parameter_hold(target.package_name, ('other', '5'))
+    assert '参数获取异常' not in fresh.summary()
+
+    fresh = BatchProgress()
+    restore_recent_parameter_holds(fresh, tmp_path, tasks, now=now + timedelta(days=1))
+    assert not fresh.parameter_hold(target.package_name, ('serial', '5'))
+
+    previous.record_parameter_result(target.package_name, (), '', {})
+    previous.record(target, 'succeeded', '适配已结束')
+    save(tmp_path, previous, 'newer', 200)
+    restore_recent_parameter_holds(fresh, tmp_path, tasks, now=now)
+    assert not fresh.parameter_hold(target.package_name, ('serial', '5'))
 
 
 def test_corrupt_or_missing_history_and_missing_list_do_not_start_work(tmp_path):

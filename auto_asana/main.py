@@ -20,9 +20,19 @@ import json
 import time
 import re
 import urllib.parse
+import calendar
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from typing import Any, Optional
+
+# Keep ``python3 main.py`` from auto_asana/ working with shared tool helpers.
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from automation_errors import (PARAMETER_REVIEW_CODES, TOOL_ERROR_CODES, execution_error_status, is_execution_error_status,
+    SPECIFIC_REVIEW_CODES, SPECIFIC_REVIEW_STATUSES, specific_review_status, is_specific_review_status,
+    BACKEND_PACKAGE_NOT_FOUND, PACKAGE_DELISTED_STATUS, is_backend_package_missing)
+from replay_reporting import PARTIAL_REPLAY_LABEL
+from backend_origin import backend_origin_headers
 
 import requests as http_requests
 
@@ -30,16 +40,16 @@ import requests as http_requests
 # 默认配置（敏感凭证仅从环境变量读取）
 # ═══════════════════════════════════════════════════════════════
 
-SHEET_ID = "11ExyD6bM_m4ECKMNTx4XqsqzA75LuFJy5y6YZz8_tYs"
-SHEET_NAME = "26年5-6月"                    # 目标工作表名称
-PROJECT_GID = "1215092379542969"            # Asana 项目 GID
-WORKSPACE_GID = "1208177697797743"          # Asana 工作区 GID
+SHEET_ID = os.getenv("APK_TOOL_SHEET_ID", "")
+SHEET_NAME = os.getenv("APK_TOOL_SHEET_NAME", "")                    # 目标工作表名称
+PROJECT_GID = os.getenv("APK_TOOL_PROJECT_GID", "")            # Asana 项目 GID
+WORKSPACE_GID = os.getenv("APK_TOOL_WORKSPACE_GID", "")          # Asana 工作区 GID
 SA_FILE = os.getenv("APK_TOOL_SA_FILE", "")
 ASANA_PAT = os.getenv("ASANA_PAT", "")
 PROXY_URL = "http://127.0.0.1:7897"         # Clash 代理地址
-PARENT_TASK_GID = "1215490559662224"         # 父任务 GID（新建任务将作为其子任务）
+PARENT_TASK_GID = os.getenv("APK_TOOL_PARENT_TASK_GID", "")         # 父任务 GID（新建任务将作为其子任务）
 GS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-CP_ADAPT_LIST_URL = "http://8.131.54.114/admin/gd_web/overseas/cp_adapt/list"
+CP_ADAPT_LIST_URL = os.getenv("CP_ADAPT_LIST_URL", "")
 CP_ADAPT_TOKEN = os.getenv("CP_ADAPT_TOKEN", "")
 
 
@@ -70,7 +80,7 @@ class AsanaTaskInfo:
 
 @dataclass(frozen=True)
 class AsanaDateParent:
-    """A weekly CP adaptation parent task discovered from Asana."""
+    """A dated CP adaptation parent task verified against Asana."""
 
     gid: str
     name: str
@@ -167,7 +177,7 @@ _PRECHECK_CODE_STATUSES = {
     "G99_APP_CRASHED": "包体闪退",
     "APP_EXITED": "启动待复检",
     "LAUNCH_FAILED": "启动失败",
-    "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
+    "APP_FOREGROUND_NOT_CONFIRMED": "页面检查原因未记录",
     "UNKNOWN": "待人工检查",
 }
 
@@ -208,6 +218,8 @@ _AUTOMATION_CODE_STATUSES = {
     "AD_IDS_EMPTY": "参数待确认",
     "BACKEND_VALIDATION_FAILED": "参数待确认",
     "BACKEND_SUBMIT_FAILED": "后台提交失败",
+    "BACKEND_PROTECTION_FAILED": "后台保护检查未通过",
+    BACKEND_PACKAGE_NOT_FOUND: PACKAGE_DELISTED_STATUS,
     "BACKEND_SUBMIT_TIMEOUT": "后台提交失败",
     "BACKEND_READBACK_NOT_FOUND": "后台回读待确认",
     "BACKEND_READBACK_MISMATCH": "后台回读待确认",
@@ -218,6 +230,7 @@ _AUTOMATION_CODE_STATUSES = {
     "BACKEND_CACHE_CLEAR_TIMEOUT": "缓存清除失败",
     "BACKEND_CACHE_CLEAR_FAILED": "缓存清除失败",
     "BACKEND_CACHE_CLEAR_REJECTED": "缓存清除失败",
+    "BACKEND_CLEAR_CACHE_PENDING": "后台缓存待同步",
     "PRECHECK_BLACKLIST_VALIDATION_FAILED": "加黑提交失败",
     "PRECHECK_BLACKLIST_LOOKUP_TIMEOUT": "加黑提交失败",
     "PRECHECK_BLACKLIST_LOOKUP_FAILED": "加黑提交失败",
@@ -240,18 +253,51 @@ _AUTOMATION_CODE_STATUSES = {
     # do not turn a clean exit or an instrumentation failure into a terminal
     # package crash.
     "APP_EXITED_DURING_AUTOMATION": "启动待复检",
+    "AGGREGATION_RESTART_FAILED": "启动待复检",
     "APP_LAUNCH_NOT_CONFIRMED": "启动失败",
-    "APP_FOREGROUND_NOT_CONFIRMED": "自动化检测异常",
-    "PRECHECK_TASK_EXCEPTION": "自动化检测异常",
+    "APP_FOREGROUND_NOT_CONFIRMED": "页面检查原因未记录",
+    "PRECHECK_TASK_EXCEPTION": "预检程序异常",
+    "DETECTION_RETRY_CHANGED": "两轮检测结果不一致",
     "DETECTION_STAGE_TIMEOUT": "检测超时待复检",
     "INJECTION_NETWORK_REVIEW": "注入网络异常待复检",
     "APP_LAUNCH_ENTRY_REVIEW": "启动入口待复检",
     "DETECTION_LOG_INCOMPLETE": "日志采集异常",
     "DETECTION_SUPPLEMENT_FAILED": "参数补查失败",
+    "DETECTION_REPORT_INCOMPLETE": "参数提取异常",
     "APP_LICENSE_CHECK_FAILED": "启动待复检",
     "NETWORK_BLOCKING_DIALOG": "网络异常，暂不适配",
-    "AUTOMATION_FAILED": "自动化失败",
+    "AUTOMATION_FAILED": "工具执行异常",
+    "TOOL_EXECUTION_ERROR": "工具执行异常",
+    "AUTOMATION_PREPARE_FAILED": "参数提取异常",
 }
+
+def backend_cache_pending_status(message=""):
+    """Keep the explicit business decision separate from its unfinished sync."""
+    reason = next((line.strip() for line in str(message or '').splitlines()
+                   if line.strip() and not line.strip().startswith('【APK Tool')), '')
+    if reason == '疑似白包，暂不适配':
+        return '疑似白包，暂不适配（后台缓存待同步）'
+    return '后台缓存待同步'
+
+
+def automation_failure_status(code, message=""):
+    """Use the same concrete status for live results and restored comments."""
+    code = str(code or "").strip().upper()
+    if is_backend_package_missing(code, message):
+        return PACKAGE_DELISTED_STATUS
+    if code == 'BACKEND_PROTECTION_FAILED' and re.search(
+        r'(?m)^后台数据保护检查未通过，未写入：本次缺少后台已有参数，停止覆盖：manual_applovin_sdk_key\s*$',
+        str(message or ''),
+    ):
+        return _AUTOMATION_CODE_STATUSES['APPLOVIN_SDK_KEY_EMPTY']
+    if code == 'BACKEND_CLEAR_CACHE_PENDING':
+        return backend_cache_pending_status(message)
+    if code in SPECIFIC_REVIEW_CODES:
+        return specific_review_status(code, message)
+    if code in TOOL_ERROR_CODES or code not in _AUTOMATION_CODE_STATUSES:
+        return execution_error_status(message)
+    return _AUTOMATION_CODE_STATUSES[code]
+
 
 _REPROCESSABLE_PRECHECK_STATUSES = frozenset({"待人工检查"})
 
@@ -297,6 +343,33 @@ def _without_no_package_blacklist_sync(stories):
     return kept
 
 
+_MANUAL_AGGREGATION_RESULT_RE = re.compile(
+    r"聚合(?:广告)?(?P<stage>适配|回放|测试)?(?:验证)?"
+    r"(?:结果|状态|本轮|已经|已|确认|复测|验证|为|是|[:：])*"
+    r"(?P<result>未能通过|未通过|不通过|未成功|不成功|未完成|失败|通过|成功|完成)"
+)
+_UNCERTAIN_AGGREGATION_PREFIX_RE = re.compile(
+    r"(?:未确认|尚未确认|还没确认|未验证|无法确认|不能确认|不能认定|不代表|不算|不是|"
+    r"不确定|待确认|待验证|需确认|需要确认|请确认|请核实|是否|如果|若|希望|预计|预期)[:：]?$"
+)
+
+
+def _manual_aggregation_result(text: str) -> str:
+    """Match an explicit aggregation outcome within a comment clause."""
+    for raw_clause in reversed(re.split(r"[，,。；;！!\n]", text)):
+        clause = "".join(raw_clause.split())
+        if "？" in clause or "?" in clause:
+            continue
+        for match in reversed(list(_MANUAL_AGGREGATION_RESULT_RE.finditer(clause))):
+            if (_UNCERTAIN_AGGREGATION_PREFIX_RE.search(clause[:match.start()])
+                    or clause[match.end():].startswith(("与否", "吗", "么", "后再", "后才", "后就"))):
+                continue
+            if match["result"] not in {"通过", "成功", "完成"}:
+                return "failed"
+            return "replay_passed" if match["stage"] == "回放" else "passed"
+    return ""
+
+
 def _classify_precheck_workflow_status_compact(
     stories: list[dict[str, Any]],
 ) -> tuple[str, bool]:
@@ -329,9 +402,10 @@ def _classify_precheck_workflow_status_compact(
         precheck_match = _PRECHECK_COMMENT_CODE_RE.search(text)
         if precheck_match:
             code = precheck_match.group(1).upper()
-            status = _PRECHECK_CODE_STATUSES.get(code)
+            status = (specific_review_status(code, text) if code in SPECIFIC_REVIEW_CODES
+                      else _PRECHECK_CODE_STATUSES.get(code))
             if status:
-                if not blacklist_locked or status == "已加黑":
+                if status == "已加黑" or (not blacklist_locked and latest_status != PACKAGE_DELISTED_STATUS):
                     latest_status = status
                     latest_status_source = "precheck"
                     blacklist_locked = status == "已加黑"
@@ -340,6 +414,17 @@ def _classify_precheck_workflow_status_compact(
         automation_match = _AUTOMATION_COMMENT_CODE_RE.search(text)
         if automation_match:
             code = automation_match.group(1).upper()
+            if latest_status == '聚合适配成功' and (
+                code in PARAMETER_REVIEW_CODES
+                or (code == 'BACKEND_PROTECTION_FAILED' and '本次缺少后台已有参数' in text)
+            ):
+                continue
+            if is_backend_package_missing(code, text):
+                code = BACKEND_PACKAGE_NOT_FOUND
+            if latest_status == PACKAGE_DELISTED_STATUS and code not in {
+                'RECHECK_REQUESTED', 'AGGREGATION_REPLAY_SUCCESS', 'AGGREGATION_REPLAY_PARTIAL_SUCCESS',
+            }:
+                continue
             if code == "RECHECK_REQUESTED":
                 blacklist_locked = False
             elif blacklist_locked and code not in {"AGGREGATION_REPLAY_SUCCESS", "AGGREGATION_REPLAY_PARTIAL_SUCCESS"}:
@@ -349,7 +434,11 @@ def _classify_precheck_workflow_status_compact(
             status = (
                 _non_game_empty_status(text)
                 if code == "NON_GAME_AGGREGATION_EMPTY"
-                else _AUTOMATION_CODE_STATUSES.get(code)
+                else (automation_failure_status(code, text)
+                      if code in TOOL_ERROR_CODES | SPECIFIC_REVIEW_CODES | {
+                          'BACKEND_CLEAR_CACHE_PENDING', 'BACKEND_PROTECTION_FAILED',
+                      }
+                      else _AUTOMATION_CODE_STATUSES.get(code))
             )
             if status:
                 latest_status = status
@@ -359,13 +448,15 @@ def _classify_precheck_workflow_status_compact(
 
         # Manual comments used before the structured APK Tool markers existed.
         normalized = re.sub(r"\s+", "", text)
-        if blacklist_locked and not re.search(r"聚合(?:适配|测试)?(?:验证)?(?:已)?(?:成功|通过|完成)", normalized):
+        manual_result = _manual_aggregation_result(text)
+        manual_success = manual_result in {"passed", "replay_passed"}
+        if blacklist_locked and not manual_success:
             continue
         # Action adaptation is a separate downstream stage.  Its success or
         # failure must not overwrite a completed aggregation result.
         if "动作适配" in normalized and "聚合" not in normalized:
             continue
-        if re.search(r"聚合(?:适配|测试)?(?:验证)?(?:已)?(?:成功|通过|完成)", normalized):
+        if manual_success:
             latest_status = "聚合适配成功"
             latest_status_source = "manual"
             blacklist_locked = False
@@ -375,6 +466,8 @@ def _classify_precheck_workflow_status_compact(
             latest_status = "已加黑"
             latest_status_source = "manual"
             blacklist_locked = True
+        elif latest_status == PACKAGE_DELISTED_STATUS:
+            continue
         elif "google无包" in normalized.lower() or "谷歌无包" in normalized:
             latest_status = "google无包"
             latest_status_source = "manual"
@@ -387,7 +480,7 @@ def _classify_precheck_workflow_status_compact(
         elif "暂不适配" in normalized or "跳过适配" in normalized:
             latest_status = "暂不适配"
             latest_status_source = "manual"
-        elif "回放" in normalized and ("失败" in normalized or "未确认" in normalized):
+        elif manual_result == "failed" or ("回放" in normalized and ("失败" in normalized or "未确认" in normalized)):
             latest_status = "回放失败"
             latest_status_source = "manual"
         elif "后台" in normalized and "提交" in normalized and "失败" in normalized:
@@ -425,7 +518,7 @@ def _classify_precheck_workflow_status_compact(
     # APKCombo availability used to be a terminal manual-handoff result.  It
     # is now an actionable intermediate state because the tool can download
     # and install that package automatically.
-    terminal = bool(latest_status) and latest_status not in {
+    terminal = bool(latest_status) and not is_execution_error_status(latest_status) and latest_status not in {
         "APKCombo有包",
         "APKCombo待确认",
         "APKPure待确认",
@@ -469,7 +562,8 @@ def classify_precheck_workflow_stages(
         precheck_match = _PRECHECK_COMMENT_CODE_RE.search(text)
         if precheck_match:
             code = precheck_match.group(1).upper()
-            status = _PRECHECK_CODE_STATUSES.get(code)
+            status = (specific_review_status(code, text) if code in SPECIFIC_REVIEW_CODES
+                      else _PRECHECK_CODE_STATUSES.get(code))
             if status:
                 precheck_status = status
                 if status not in {"APKCombo有包", "APKCombo待确认", "APKPure待确认", "第三方下载待确认", "待人工检查", "启动待复检", "待处理"}:
@@ -479,6 +573,10 @@ def classify_precheck_workflow_stages(
         automation_match = _AUTOMATION_COMMENT_CODE_RE.search(text)
         if automation_match:
             code = automation_match.group(1).upper()
+            if final_business_status in {'聚合适配成功', PARTIAL_REPLAY_LABEL} and code in PARAMETER_REVIEW_CODES:
+                continue
+            if is_backend_package_missing(code, text):
+                code = BACKEND_PACKAGE_NOT_FOUND
             if code == "ALL_NETWORK_NO_PACKAGE":
                 precheck_status = "全网无包"
                 final_business_status = "全网无包"
@@ -520,7 +618,11 @@ def classify_precheck_workflow_stages(
                             interstitial_replay_status = value
                         else:
                             rewarded_replay_status = value
-                final_business_status = "聚合适配成功"
+                final_business_status = (PARTIAL_REPLAY_LABEL if code == 'AGGREGATION_REPLAY_PARTIAL_SUCCESS'
+                                         else '聚合适配成功')
+            elif code == BACKEND_PACKAGE_NOT_FOUND:
+                backend_submission_status = '本次未提交'
+                final_business_status = PACKAGE_DELISTED_STATUS
             elif code in {"NON_GAME_AGGREGATION_EMPTY", "AGGREGATION_TYPE_EMPTY_NOT_ADAPTED"}:
                 aggregation_detection_status = _non_game_empty_status(text)
                 final_business_status = aggregation_detection_status
@@ -591,6 +693,11 @@ def classify_precheck_workflow_stages(
                 aggregation_detection_status = _AUTOMATION_CODE_STATUSES.get(
                     code, "参数待确认"
                 )
+            elif code == 'BACKEND_CLEAR_CACHE_PENDING':
+                backend_submission_status = '后台缓存待同步'
+                if backend_cache_pending_status(text).startswith('疑似白包'):
+                    aggregation_detection_status = '疑似白包，暂不适配'
+                    final_business_status = '疑似白包，暂不适配'
             elif code.startswith(("BACKEND_", "PRECHECK_BLACKLIST_")):
                 backend_submission_status = _AUTOMATION_CODE_STATUSES.get(
                     code, "后台提交失败"
@@ -632,21 +739,21 @@ def classify_precheck_workflow_stages(
                 "G99_APP_CRASHED",
                 "APP_EXITED_DURING_AUTOMATION",
                 "APP_LAUNCH_NOT_CONFIRMED",
+                "AGGREGATION_RESTART_FAILED",
                 "APP_FOREGROUND_NOT_CONFIRMED",
-                "PRECHECK_TASK_EXCEPTION",
+                "PRECHECK_TASK_EXCEPTION", "DETECTION_RETRY_CHANGED",
                 "DETECTION_STAGE_TIMEOUT",
                 "DETECTION_SDK_ENVIRONMENT_REVIEW",
                 "DETECTION_LOG_INCOMPLETE",
                 "DETECTION_SUPPLEMENT_FAILED",
+                "DETECTION_REPORT_INCOMPLETE",
                 "INJECTION_NETWORK_REVIEW",
                 "APP_LAUNCH_ENTRY_REVIEW",
                 "APP_LICENSE_CHECK_FAILED",
                 "NETWORK_BLOCKING_DIALOG",
-                "AUTOMATION_FAILED",
+                "AUTOMATION_FAILED", "TOOL_EXECUTION_ERROR", "AUTOMATION_PREPARE_FAILED",
             }:
-                final_business_status = _AUTOMATION_CODE_STATUSES.get(
-                    code, "自动化失败"
-                )
+                final_business_status = automation_failure_status(code, text)
             continue
 
         if "动作适配" in normalized and "聚合" not in normalized:
@@ -656,7 +763,14 @@ def classify_precheck_workflow_stages(
                 action_adaptation_status = "动作适配失败"
             continue
 
-        if re.search(r"聚合(?:适配|测试)?(?:验证)?(?:已)?(?:成功|通过|完成)", normalized):
+        manual_result = _manual_aggregation_result(text)
+        if manual_result == "replay_passed":
+            final_business_status = "聚合适配成功"
+            if interstitial_replay_status != "回放成功":
+                interstitial_replay_status = ""
+            if rewarded_replay_status != "回放成功":
+                rewarded_replay_status = ""
+        elif manual_result == "passed":
             aggregation_detection_status = "参数已确认"
             interstitial_replay_status = "回放成功"
             rewarded_replay_status = "回放成功"
@@ -671,13 +785,18 @@ def classify_precheck_workflow_stages(
             final_business_status = "其他归因"
         elif "暂不适配" in normalized or "跳过适配" in normalized:
             final_business_status = "暂不适配"
-        elif "回放" in normalized and ("失败" in normalized or "未确认" in normalized):
+        elif manual_result == "failed" or ("回放" in normalized and ("失败" in normalized or "未确认" in normalized)):
             interstitial_replay_status = "回放失败"
             rewarded_replay_status = "回放失败"
+            if final_business_status in {'聚合适配成功', PARTIAL_REPLAY_LABEL}:
+                final_business_status = ""
 
     if workflow_status == "已加黑":
         precheck_status = "已加黑"
         final_business_status = "已加黑"
+    elif workflow_status == PACKAGE_DELISTED_STATUS:
+        backend_submission_status = '本次未提交'
+        final_business_status = PACKAGE_DELISTED_STATUS
 
     return WorkflowStageStatuses(
         workflow_status=workflow_status,
@@ -1073,6 +1192,10 @@ ASANA_ADAPTATION_PARENT_RE = re.compile(
     r"(?P<end_month>\d{1,2})\.(?P<end_day>\d{1,2})】"
     r"\s*聚合/动作适配$"
 )
+ASANA_MONTHLY_PARENT_RE = re.compile(
+    r"^【A2适配】CP适配\s*&\s*巡检[（(](?P<year>\d{4}|\d{2})\."
+    r"(?P<start_month>\d{1,2})-(?P<end_month>\d{1,2})[）)]$"
+)
 
 
 def _compact_asana_date(value: date) -> str:
@@ -1093,14 +1216,27 @@ def expected_adaptation_parent_name(target_date: date) -> str:
 def parse_asana_adaptation_parent_task(
     task: dict[str, Any],
 ) -> Optional[AsanaDateParent]:
-    """Parse a weekly CP adaptation parent task from an Asana task record."""
+    """Parse an established weekly title or the A2 monthly parent title."""
     name = str(task.get("name") or "").strip()
     gid = str(task.get("gid") or "").strip()
     if not name or not gid:
         return None
     match = ASANA_ADAPTATION_PARENT_RE.fullmatch(name)
     if not match:
-        return None
+        monthly = ASANA_MONTHLY_PARENT_RE.fullmatch(name)
+        if not monthly:
+            return None
+        year = int(monthly.group('year'))
+        if len(monthly.group('year')) == 2:
+            year += 2000
+        start_month, end_month = int(monthly.group('start_month')), int(monthly.group('end_month'))
+        if end_month < start_month:
+            return None
+        try:
+            return AsanaDateParent(gid, name, date(year, start_month, 1),
+                date(year, end_month, calendar.monthrange(year, end_month)[1]))
+        except (ValueError, calendar.IllegalMonthError):
+            return None
 
     try:
         start_date = date(
@@ -1601,8 +1737,7 @@ def fetch_cp_adapt_records(
     headers = {
         "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json;charset=UTF-8",
-        "Origin": "http://data_center_web_internet.hongdinghe.cn",
-        "Referer": "http://data_center_web_internet.hongdinghe.cn/",
+        **backend_origin_headers(api_url),
         "X-Token": x_token,
         "token": token,
     }
@@ -1930,6 +2065,15 @@ class _TasksFacade:
     def __init__(self, api):
         self._api = api
 
+    def get_task(self, task_gid, opt_fields=None):
+        opts = {}
+        if opt_fields:
+            opts['opt_fields'] = ','.join(opt_fields) if isinstance(opt_fields, list) else opt_fields
+        return self._api.get_task(task_gid, opts)
+
+    def set_parent(self, task_gid, parent_gid):
+        return self._api.set_parent_for_task({'data': {'parent': parent_gid}}, task_gid, {})
+
     def get_tasks_for_section(self, section_gid, opt_fields=None):
         opts = {}
         if opt_fields:
@@ -2193,6 +2337,8 @@ def build_precheck_asana_comment(result: dict) -> str:
         "LAUNCH_FAILED": "应用无法正常启动，需要人工确认",
     }
     message = messages.get(code)
+    if code == "APP_FOREGROUND_NOT_CONFIRMED":
+        message = specific_review_status(code, result.get("detail"))
     if not message:
         return ""
 
@@ -2228,9 +2374,9 @@ RESETTABLE_PRECHECK_STATUSES = frozenset({
     "准备下载", "下载中", "后台下载中", "补下载中", "待补下载", "下载已暂停",
     "Google登录待人工确认",
     "登录入口待复检",
-    "自动化失败", "待人工检查", "待人工", "待处理", "第三方下载待确认", "加黑状态待核验",
+    "自动化失败", "工具执行异常", "参数提取异常", "待人工检查", "待人工", "待处理", "第三方下载待确认", "加黑状态待核验",
     "APKCombo有包", "APKCombo待确认", "APKPure待确认",
-    "日志采集异常", "参数补查失败",
+    "日志采集异常", "参数补查失败", "检测报告未完成",
     "包体闪退", "启动失败", "启动待复检", "前台状态待复检", "自动化检测异常", "检测超时待复检", "日志采集待复检", "SDK环境待复检", "注入网络异常待复检", "安装失败", "回放失败",
     "参数待确认", "聚合id识别为空", "聚合类型识别为空", "非游戏参数为空",
     "af_key为空", "AppLovin SDK Key为空，暂不适配",
@@ -2238,7 +2384,7 @@ RESETTABLE_PRECHECK_STATUSES = frozenset({
     "广告未触发待验证", "广告展示待验证", "回放环境待复检",
     "聚合推断待复检", "MAX推断待复检", "TradPlus暂不适配",
     "TradPlus聚合未识别出聚合广告id，暂不适配",
-})
+}) | SPECIFIC_REVIEW_STATUSES
 
 
 def reset_automation_failed_tasks_for_date(
@@ -2259,7 +2405,8 @@ def reset_automation_failed_tasks_for_date(
         )
         if (
             task.gid in task_gids and task.gid not in unreadable_gids and not task.completed
-            and current_status in RESETTABLE_PRECHECK_STATUSES
+            and (current_status in RESETTABLE_PRECHECK_STATUSES
+                 or is_execution_error_status(current_status) or is_specific_review_status(current_status))
         ):
             try:
                 # Do not deduplicate this marker: a task can fail again after
@@ -2368,17 +2515,37 @@ def find_matching_adaptation_parent_task(
     client,
     target_date: date,
     workspace_gid: str = WORKSPACE_GID,
+    preferred_parent_gid: str = "",
 ) -> AsanaDateParent:
-    """Find the weekly CP adaptation parent matching ``target_date``.
+    """Use the specified parent or choose the narrowest current date range.
 
-    The old workflow relied on a manually saved parent GID.  That is unsafe
-    when a new weekly parent is created in Asana: the next sync can silently
-    keep writing under last week's parent.  Search the workspace by the
-    expected date token instead.  Prefer a parent containing ``target_date``;
-    when the current period has not been created, fall back to the latest
-    historical parent whose end date is before ``target_date``.  This supports
-    periods where Asana keeps using the same parent for several weeks.
+    If no current parent is found, use the historical parent with the most
+    recent end date. Ties at either priority require an explicit choice.
     """
+    if preferred_parent_gid:
+        gid = str(preferred_parent_gid).strip()
+        if not re.fullmatch(r'\d+', gid):
+            raise RuntimeError('指定父任务 GID 无效，未执行同步')
+        try:
+            raw = client.tasks.get_task(gid, opt_fields=[
+                'gid', 'name', 'completed', 'workspace.gid', 'parent.gid'])
+        except Exception as exc:
+            raise RuntimeError(f'指定父任务读取失败，未切换到其他父表：{exc}') from exc
+        parsed = parse_asana_adaptation_parent_task(raw)
+        parent = raw.get('parent')
+        # A date parent can itself be a subtask of the monthly overview.
+        # Reject malformed/self references, not a valid container hierarchy.
+        parent_valid = parent is None or (isinstance(parent, dict)
+            and re.fullmatch(r'\d+', str(parent.get('gid') or ''))
+            and str(parent['gid']) != gid)
+        if (str(raw.get('gid') or '') != gid
+                or str((raw.get('workspace') or {}).get('gid') or '') != str(workspace_gid)
+                or raw.get('completed') is not False or not parent_valid or not parsed):
+            raise RuntimeError('指定父任务校验失败：请检查工作区、完成状态、日期标题及上级引用；未执行同步')
+        if not parsed.start_date <= target_date <= parsed.end_date:
+            raise RuntimeError(f'指定父任务日期不匹配：{parsed.name} 不包含 {target_date.isoformat()}，请更新父任务后重试')
+        return parsed
+
     expected_name = expected_adaptation_parent_name(target_date)
     week_start = target_date - timedelta(days=target_date.weekday())
     week_end = week_start + timedelta(days=4)
@@ -2412,32 +2579,22 @@ def find_matching_adaptation_parent_task(
                     parents[parsed.gid] = parsed
         return parents
 
-    def _current_parent(parents: dict[str, AsanaDateParent]) -> Optional[AsanaDateParent]:
-        matches = [
-            item for item in parents.values()
-            if item.start_date <= target_date <= item.end_date
-        ]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            choices = "、".join(f"{item.name}（{item.gid}）" for item in matches)
-            raise RuntimeError(
-                f"Asana 日期父表检查中止：{expected_name} 存在多个当期父表：{choices}。"
-                "请保留一个后再同步。"
-            )
-        return None
-
+    # A full-week result can coexist with a shorter period whose title does
+    # not contain the exact week token. Compare both search results together.
     candidates = _collect(_search(search_text))
-    current = _current_parent(candidates)
-    if current:
-        return current
-
-    # The date-specific search intentionally stays fast for the normal case.
-    # Only perform the broader lookup when no current parent was found.
     candidates.update(_collect(_search("聚合/动作适配")))
-    current = _current_parent(candidates)
+    current = [item for item in candidates.values() if item.start_date <= target_date <= item.end_date]
     if current:
-        return current
+        shortest = min(item.end_date - item.start_date for item in current)
+        narrowest = [item for item in current if item.end_date - item.start_date == shortest]
+        if len(narrowest) == 1:
+            return narrowest[0]
+        choices = "、".join(f"{item.name}（{item.gid}）" for item in narrowest)
+        raise RuntimeError(
+            f"Asana 日期父表检查中止：{expected_name} 存在多个当期父表，日期范围并列最窄：{choices}。"
+            "请指定本次同步使用的父任务。"
+        )
+
     historical = [
         item for item in candidates.values()
         if item.end_date < target_date
@@ -2525,6 +2682,8 @@ def migrate_previous_day_tasks(
     target_section_gid: str,
     wanted_task_names: list[str],
     today: Optional[date] = None,
+    *,
+    delisted_task_names: Optional[set[str]] = None,
 ) -> dict[str, AsanaTaskInfo]:
     """Reuse unfinished tasks from yesterday instead of creating duplicates.
 
@@ -2554,6 +2713,15 @@ def migrate_previous_day_tasks(
     migrated: dict[str, AsanaTaskInfo] = {}
     for task_name, task_info in previous_tasks.items():
         if task_name not in wanted:
+            continue
+        stories = client.stories.get_stories_for_task(
+            task_info.gid,
+            opt_fields=["text", "resource_subtype", "type", "created_at"],
+        )
+        stages = classify_precheck_workflow_stages(list(stories or []))
+        if stages.final_business_status == PACKAGE_DELISTED_STATUS:
+            if delisted_task_names is not None:
+                delisted_task_names.add(task_name)
             continue
         client.sections.add_task_for_section(target_section_gid, task_info.gid)
         migrated[task_name] = task_info
@@ -2637,6 +2805,7 @@ def sync_packages(
     parent_task_gid: str = PARENT_TASK_GID,
     notes_by_name: Optional[dict[str, str]] = None,
     validated_parent_task: Optional[AsanaDateParent] = None,
+    preferred_parent_task_gid: str = "",
 ) -> dict:
     """
     主同步编排函数 — Sheet → 过滤 → 差集 → Asana 增量同步（幂等）。
@@ -2650,6 +2819,7 @@ def sync_packages(
         today:        可选，注入日期用于测试。
         parent_task_gid: 历史兼容参数；实际父任务由同步日期自动匹配。
         validated_parent_task: 可选，已在本次组合流程开始前校验过的日期父表。
+        preferred_parent_task_gid: 明确启用的指定父任务；必须属于当前日期，失败不回退。
 
     Returns:
         dict 同步结果摘要。
@@ -2674,11 +2844,16 @@ def sync_packages(
     # 4. 安全前置检查：优先使用当期父表；当新父表尚未创建时允许使用
     #    目标日期之前最新的历史父表。这个检查必须位于任何 Asana 写入之前。
     adaptation_parent = validated_parent_task
+    if preferred_parent_task_gid and adaptation_parent is not None:
+        if (adaptation_parent.gid != preferred_parent_task_gid
+                or not adaptation_parent.start_date <= sync_date <= adaptation_parent.end_date):
+            raise RuntimeError('预校验父任务与指定父任务或同步日期不一致，未执行同步')
     if adaptation_parent is None:
-        adaptation_parent = find_matching_adaptation_parent_task(
-            asana_client,
-            sync_date,
-        )
+        if preferred_parent_task_gid:
+            adaptation_parent = find_matching_adaptation_parent_task(
+                asana_client, sync_date, preferred_parent_gid=preferred_parent_task_gid)
+        else:
+            adaptation_parent = find_matching_adaptation_parent_task(asana_client, sync_date)
     elif adaptation_parent.start_date > sync_date:
         raise RuntimeError(
             "Asana 日期父表检查中止：预校验的父表 "
@@ -2698,18 +2873,23 @@ def sync_packages(
     # 8. 先复用昨日仍未完成的同名任务，避免每天重复创建。CP 后台写入
     # Sheet 时已经把既有行的“完成时间”更新为今天；这里同步迁移 Asana 分组。
     missing_today_names = compute_diff(task_names, existing_names)
+    delisted_task_names: set[str] = set()
     migrated_tasks = migrate_previous_day_tasks(
         asana_client,
         project_gid,
         section_gid,
         missing_today_names,
         today=today,
+        delisted_task_names=delisted_task_names,
     )
     existing_tasks.update(migrated_tasks)
     existing_names.update(migrated_tasks.keys())
+    if preferred_parent_task_gid:
+        for migrated_task in migrated_tasks.values():
+            asana_client.tasks.set_parent(migrated_task.gid, adaptation_parent.gid)
 
     # 9. 只有今天与昨日均不存在的任务才新建
-    new_task_names = compute_diff(task_names, existing_names)
+    new_task_names = compute_diff(task_names, existing_names | delisted_task_names)
 
     # 10. 创建任务。parent_task_gid 作为历史配置参数保留兼容性，但不再
     #     决定新任务归属；实际使用每次由 Asana 日期父表检查解析出的 GID。
@@ -2769,6 +2949,9 @@ def main() -> None:
     print("=" * 60)
     print("  Google Sheets → Asana 幂等同步")
     print("=" * 60)
+
+    if not all((SHEET_ID, SHEET_NAME, PROJECT_GID)):
+        raise SystemExit("请设置 APK_TOOL_SHEET_ID、APK_TOOL_SHEET_NAME 和 APK_TOOL_PROJECT_GID")
 
     # 1. 构建客户端
     print("\n[1/4] 初始化认证 ...")

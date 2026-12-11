@@ -4,6 +4,7 @@ Only the verified interstitial/2 cache format is promoted. Other SDK formats
 stay excluded until their schema has independent evidence.
 """
 import json
+from device_file_read import file_read_failure
 import re
 import shlex
 import sqlite3
@@ -120,7 +121,7 @@ def supplement_tradplus_config(fields, adb, uid, *, runner=subprocess.run):
         package = packages[0]
         if fields.get('_detector_package') not in (None, '', package): raise ValueError('检测包名冲突')
         path = f'/data/user/{int(uid)//100000}/{package}/databases/tradplus.db'
-        def read(suffix='', optional=False):
+        def read(suffix='', allow_missing=False):
             nonlocal mode
             target = path + suffix
             for candidate in ([mode] if mode else ['direct', 'run-as', 'su-c', 'su-0']):
@@ -132,19 +133,28 @@ def supplement_tradplus_config(fields, adb, uid, *, runner=subprocess.run):
                 elif candidate == 'su-c': args = ['exec-out', 'su', '-c', shlex.quote(shlex.join(args))]
                 else: args = ['exec-out', 'su', '0', *args]
                 r = run(args, True)
-                if r.returncode == 0 and (optional or r.stdout.startswith(b'SQLite format 3\0')):
+                failure = file_read_failure(r, target)
+                if allow_missing and failure == 'missing':
+                    mode = candidate
+                    return None
+                if not failure and (suffix or r.stdout.startswith(b'SQLite format 3\0')):
                     mode = candidate; return r.stdout
-                if optional and b'No such file or directory' in (r.stderr or b''):
-                    return b''
             raise ValueError('TradPlus数据库或WAL不可读')
-        database, wal, journal = read(), read('-wal', True), read('-journal', True)
+        sdk_only = recovering and not fields.get('_tradplus_config_candidate')
+        database = read(allow_missing=sdk_only)
+        wal, journal = read('-wal', True), read('-journal', True)
+        if database is None:
+            if wal is not None or journal is not None or read(allow_missing=True) is not None:
+                raise ValueError('TradPlus本地数据库状态不一致，稍后重查')
+            fields['_tradplus_config_read'] = '已确认目标包无 TradPlus 本地数据库或旁路文件'
+            return fields
         if journal and any(journal[:28]):
             raise ValueError('TradPlus回滚日志非空，稍后重查')
         # Concurrent writes invalidate this snapshot; an old main DB cannot
         # silently replace unreadable or changing committed WAL contents.
         if read() != database or read('-wal', True) != wal or read('-journal', True) != journal:
             raise ValueError('TradPlus配置正在写入，稍后重查')
-        facts = parse_tradplus_database(database, wal)
+        facts = parse_tradplus_database(database, wal or b'')
         ids = facts['插屏聚合id']
         opposite = {s.upper() for s in re.split(r'[,，\s]+', str(fields.get('激励视频聚合id') or ''))}
         opposite.update(str(s).upper() for s in fields.get('_tradplus_splash_ids', []))

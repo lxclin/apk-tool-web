@@ -57,6 +57,96 @@ FIELDS = {
 }
 
 
+@pytest.mark.parametrize('extra', [{}, {'_tradplus_config_candidate': True},
+                                  {'_tradplus_config_pending_validation': True},
+                                  {'_supplement_cadence_deferred': True},
+                                  {'_google_play_installs': 1000}])
+def test_unfinished_detector_does_not_become_tradplus_or_empty_business_result(extra):
+    fields={'_autodetector_report_complete': False, '最终判断': '',
+            '完整日志': 'ZGSDK.AutoDetector: 执行动态运行时检测...', **extra}
+    code,message=detection_field_issue(fields)
+    assert code=='DETECTION_REPORT_INCOMPLETE'
+    assert '未输出最终判断' in message and '不要据此判定聚合类型' in message
+    assert 'TradPlus' not in message
+
+
+def test_complete_detector_with_missing_fields_keeps_existing_result():
+    fields={'_autodetector_report_complete': True, '_autodetector_result_seen': True,
+            '_autodetector_final_verdict': '未检测到主要聚合平台', '最终判断': ''}
+    assert detection_field_issue(fields)[0]=='AGGREGATION_TYPE_EMPTY'
+    assert detection_field_issue(dict(fields,_tradplus_config_candidate=True))[0]=='AGGREGATION_RESULT_INCOMPLETE'
+    assert detection_field_issue(dict(fields,_supplement_cadence_deferred=True,归因平台='Tenjin'))[0]=='AGGREGATION_RESULT_INCOMPLETE'
+
+
+def test_verdict_without_report_footer_is_distinguished_from_no_verdict():
+    fields={'_autodetector_report_complete': False, '_autodetector_result_seen': True,
+            '_autodetector_final_verdict': 'AdMob聚合'}
+    code,message=detection_field_issue(fields)
+    assert code=='DETECTION_REPORT_INCOMPLETE' and '详细报告未完成' in message
+    assert '未输出最终判断' not in message
+
+
+def test_incomplete_report_preserves_independent_environment_interruption():
+    fields={'_autodetector_report_complete':False,
+            '_final_supplement_interruption':{'code':'ADB_NO_DEVICE','message':'设备断开'}}
+    assert detection_field_issue(fields)==('ADB_NO_DEVICE','设备断开')
+    fields={'_autodetector_report_complete':False,'归因平台':'Tenjin'}
+    assert detection_field_issue(fields)[0]=='UNSUPPORTED_ATTRIBUTION'
+
+
+def test_incomplete_report_does_not_cut_short_initial_detector_wait():
+    extract=MagicMock(side_effect=[{'ok':True,'_autodetector_report_complete':False},
+                                  dict(FIELDS,_autodetector_report_complete=True)])
+    restart=MagicMock()
+    result=detect_aggregation_with_one_retry('com.demo',extract,restart_app=restart,
+        initial_wait_seconds=10,sleep=lambda _:None)
+    assert result['ok'] and extract.call_count==2
+    restart.assert_not_called()
+
+
+def test_unfinished_first_snapshot_still_accepts_late_complete_result():
+    restart=MagicMock()
+    final=MagicMock(return_value=dict(FIELDS,_autodetector_report_complete=True))
+    result=detect_aggregation_with_one_retry('com.demo',lambda: {},restart_app=restart,
+        first_fields={'ok':True,'_autodetector_report_complete':False},
+        final_extract_fields=final,sleep=lambda _:None)
+    assert result['ok'] and result['fields']['_late_detection_recovered']
+    restart.assert_not_called()
+
+
+def test_incomplete_report_terminal_code_after_wait_budget():
+    restart=MagicMock()
+    incomplete={'ok':True,'_autodetector_report_complete':False,'_tradplus_config_candidate':True}
+    result=detect_aggregation_with_one_retry('com.demo',lambda:dict(incomplete),restart_app=restart,
+        initial_wait_seconds=2,initial_poll_seconds=1,sleep=lambda _:None)
+    assert not result['ok'] and result['code']=='DETECTION_REPORT_INCOMPLETE'
+    restart.assert_not_called()
+
+
+@pytest.mark.parametrize('other_pid', [False,True])
+def test_unfinished_parser_attaches_only_same_process_paired_module_clue(other_pid):
+    from adb_pusher import parse_autodetector_fields
+    pid='43' if other_pid else '42'
+    logs=[
+        '11-03 14:45:00.000 42 42 D [ZG:D]: ZGSDK.AutoDetector: 开始聚合平台检测...',
+        f'11-03 14:45:01.000 {pid} 99 E ChimeraApkLoader: Failed to load code for module FileApk(/data/user_de/0/com.google.android.gms/app_chimera/m/abc/dl-AdsFdrDynamite.integ.apk)',
+        f'11-03 14:45:01.200 {pid} 99 E DynamiteLoaderV2Impl: Failed to create module context.',
+        '11-03 14:45:45.000 42 42 D [ZG:D]: ZGSDK.AutoDetector: 执行动态运行时检测...']
+    fields=parse_autodetector_fields(logs)
+    code,message=detection_field_issue(fields)
+    assert code=='DETECTION_REPORT_INCOMPLETE'
+    assert ('线索：' in message) is not other_pid
+
+
+def test_new_detector_round_does_not_inherit_old_complete_verdict_or_module_error():
+    from adb_pusher import parse_autodetector_fields
+    logs=['11-03 14:40:00.000 42 42 D [ZG:D]: ZGSDK.AutoDetector: 最终判断: AdMob聚合',
+          '11-03 14:40:00.001 42 42 D [ZG:D]: ZGSDK.AutoDetector: 日志分析:',
+          '11-03 14:45:00.000 43 43 D [ZG:D]: ZGSDK.AutoDetector: 开始聚合平台检测...',
+          '11-03 14:45:45.000 43 43 D [ZG:D]: ZGSDK.AutoDetector: 执行动态运行时检测...']
+    assert detection_field_issue(parse_autodetector_fields(logs))[0]=='DETECTION_REPORT_INCOMPLETE'
+
+
 def test_detection_review_evidence_explains_gaps_without_leaking_sdk_keys():
     fields = {
         "最终判断": "未检测到主要聚合平台",
@@ -150,7 +240,7 @@ def test_cache_get_retries_ssl_with_trusted_system_ca_without_disabling_verify()
     ):
         actual = _get_with_system_ca_retry(
             session,
-            "https://a2-2.hilong.vip/a2/delete_a2_package_cache",
+            "https://cache.example.test/a2/delete_a2_package_cache",
             params={"package_name": "com.demo"},
             timeout=10,
         )
@@ -1460,14 +1550,14 @@ def test_validates_at_least_one_ad_id():
 
 def test_derives_submit_endpoint_from_configured_list_endpoint():
     assert derive_backend_submit_url(
-        "http://8.131.54.114/admin/gd_web/overseas/cp_adapt/list"
-    ) == "http://8.131.54.114/admin/gd_web/overseas/s10_package_info"
+        "http://192.0.2.10/admin/gd_web/overseas/cp_adapt/list"
+    ) == "http://192.0.2.10/admin/gd_web/overseas/s10_package_info"
 
 
 def test_derives_list_endpoint_from_submit_endpoint():
     assert derive_backend_list_url(
-        "http://8.131.54.114/admin/gd_web/overseas/s10_package_info"
-    ) == "http://8.131.54.114/admin/gd_web/overseas/cp_adapt/list"
+        "http://192.0.2.10/admin/gd_web/overseas/s10_package_info"
+    ) == "http://192.0.2.10/admin/gd_web/overseas/cp_adapt/list"
 
 
 def test_builds_api_payload_with_same_mapping_as_manual_url():
@@ -1516,7 +1606,7 @@ def test_api_submit_posts_tokens_and_verifies_response_fields():
     result = submit_backend_via_api(
         FIELDS,
         "com.demo",
-        api_url="http://8.131.54.114/admin/gd_web/overseas/cp_adapt/list",
+        api_url="http://192.0.2.10/admin/gd_web/overseas/cp_adapt/list",
         x_token="session-token",
         token="fixed-token",
         user_name="rain",
@@ -1566,7 +1656,7 @@ def test_inferred_replay_failure_clears_all_backend_fields_and_keeps_note():
 
     result = clear_backend_adaptation_via_api(
         "com.inferred.game",
-        api_url="http://8.131.54.114/admin/gd_web/overseas/cp_adapt/list",
+        api_url="http://192.0.2.10/admin/gd_web/overseas/cp_adapt/list",
         x_token="session-token",
         token="fixed-token",
         user_name="rain",
@@ -1590,6 +1680,37 @@ def test_inferred_replay_failure_clears_all_backend_fields_and_keeps_note():
     ):
         assert submitted[field] is None
     session.get.assert_called_once()
+
+
+def test_launch_failure_clears_only_aggregation_and_verifies_backend_readback():
+    from automation_adaptation import BACKEND_AGGREGATION_FIELDS, LAUNCH_UNCONFIRMED_NOTE
+    session = MagicMock()
+    payload = build_backend_clear_payload("com.launch.review", note=LAUNCH_UNCONFIRMED_NOTE)
+    preserved = {'attribution_platform': 'AppsFlyer', 'af_key': 'example-key',
+                 'activity_main_page': 'com.launch.Main', 'activity_guide_page': 'com.launch.Guide'}
+    payload.update(preserved)
+    old = {**payload, 'aggr_platform': 'admob',
+           'aggr_chaping_id': 'ca-app-pub-1234567890123456/1234567890',
+           'aggr_jilishipin_id': 'ca-app-pub-1234567890123456/1234567891',
+           'manual_applovin_sdk_key': 'old-sdk-key'}
+    submitted = MagicMock()
+    submitted.json.return_value = {'code': 200, 'data': payload}
+    readback = MagicMock()
+    readback.json.return_value = {'code': 200, 'data': {'data': [payload], 'total': 1}}
+    session.post.side_effect = [submitted, readback]
+    _prepend_backend_lookup(session, old)
+    session.get.return_value.json.return_value = {'code': 200, 'message': 'success', 'data': 1}
+
+    result = clear_backend_adaptation_via_api(
+        'com.launch.review', api_url='http://example.test/admin/gd_web/overseas/cp_adapt/list',
+        x_token='test-x-token', token='test-token', note=LAUNCH_UNCONFIRMED_NOTE,
+        aggregation_only=True, readback_delay_seconds=0, session=session)
+
+    assert result['ok'] and result['backend_readback_verified']
+    written = session.post.call_args_list[1].kwargs['json']
+    assert all(written[key] is None for key in BACKEND_AGGREGATION_FIELDS)
+    assert {key: written[key] for key in preserved} == preserved
+    assert written['ps'] == LAUNCH_UNCONFIRMED_NOTE
 
 
 
@@ -2301,6 +2422,7 @@ def test_rejected_symbolic_ids_do_not_veto_white_package_rule(extra, expected_co
         "ZGSDK.AutoDetector: 激励视频聚合id: video",
         "ZGSDK.AutoDetector: 插屏聚合id: inter",
         "ZGSDK.AutoDetector: 归因平台: [AppsFlyer, Adjust]",
+        "ZGSDK.AutoDetector: 日志分析:",
     ])
     apply_aggregation_type_fallback(fields)
     fields.update(_google_play_installs=1000, _google_play_installs_text="1K+")

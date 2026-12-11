@@ -17,7 +17,7 @@ WORKFLOW_SCHEMA_VERSION = 1
 def get_build_info() -> dict:
     frozen = bool(getattr(sys, "frozen", False))
     edition = os.environ.get("APK_TOOL_BUILD_EDITION", "source").strip().lower()
-    if edition not in {"source", "standard", "internal"}:
+    if edition not in {"source", "standard", "internal", "distribution"}:
         edition = "source"
     return {
         "name": APP_NAME,

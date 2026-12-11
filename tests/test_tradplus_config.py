@@ -48,6 +48,45 @@ def test_root_type_not_network_or_open_native_ids(tmp_path):
     assert 'TradPlus数据库带类型广告位策略' in format_aggregation_fields(f)
     assert len(calls)==7
 
+
+@pytest.mark.parametrize('stream', ['stdout', 'stderr'])
+@pytest.mark.parametrize('exit_code', [0, 1])
+def test_absent_sidecar_diagnostics_do_not_hide_valid_main_database(tmp_path, stream, exit_code):
+    raw = database(tmp_path, [(I, bean())])
+    def run(args, **kwargs):
+        if '--uid' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.demo uid:10001\n')
+        target = args[-1]
+        if target.endswith(('-wal', '-journal')):
+            error = ('head: '+target+': No such file or directory\n').encode()
+            return SimpleNamespace(returncode=exit_code, stdout=error if stream == 'stdout' else b'',
+                                   stderr=error if stream == 'stderr' else b'')
+        return SimpleNamespace(returncode=0, stdout=raw, stderr=b'')
+    f = fields(**{'最终判断': 'TradPlus聚合'})
+    supplement_tradplus_config(f, 'adb', '10001', runner=run)
+    assert f['插屏聚合id'] == I and not f.get('_tradplus_config_incomplete')
+
+
+@pytest.mark.parametrize('suffix', ['-wal', '-journal'])
+@pytest.mark.parametrize('problem', ['denied', 'hot_or_corrupt', 'other_path_missing'])
+def test_optional_sidecar_read_failure_is_never_silently_ignored(tmp_path, suffix, problem):
+    raw = database(tmp_path, [(I, bean())])
+    def run(args, **kwargs):
+        if '--uid' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.demo uid:10001\n')
+        target = args[-1]
+        content = raw
+        if target.endswith(('-wal', '-journal')):
+            content = b''
+        if target.endswith(suffix):
+            content = (('head: '+target+': Permission denied\n').encode() if problem == 'denied' else
+                       b'corrupt-or-hot-sidecar' if problem == 'hot_or_corrupt' else
+                       b'head: /data/user/0/com.other/other.db: No such file or directory\n')
+        return SimpleNamespace(returncode=0, stdout=content, stderr=b'')
+    f = fields(**{'最终判断': 'TradPlus聚合'})
+    supplement_tradplus_config(f, 'adb', '10001', runner=run)
+    assert not f.get('插屏聚合id') and f['_tradplus_config_incomplete']
+
 @pytest.mark.parametrize('kind,number',[('splash',3),('native',1),('banner',4),('rewarded',5),('interstitial',3),('unknown',2)])
 def test_unverified_formats_not_promoted(tmp_path,kind,number):
     assert not parse_tradplus_database(database(tmp_path,[(I,bean(kind,number))]))['插屏聚合id']
@@ -104,6 +143,24 @@ def test_unreadable_cache_prevents_white_or_empty_id_terminal():
     supplement_tradplus_config(f,'adb','10001',runner=run)
     assert not is_suspected_white_package(f)
     assert detection_field_issue(f)[0]=='AGGREGATION_RESULT_INCOMPLETE'
+
+
+@pytest.mark.parametrize('problem', [None, 'configured', 'denied', 'wal_present'])
+def test_sdk_only_missing_database_is_distinct_from_incomplete_config(problem):
+    def run(args, **kwargs):
+        if '--uid' in args:
+            return SimpleNamespace(returncode=0, stdout='package:com.demo uid:10001\n')
+        path = args[-1]
+        if problem == 'wal_present' and path.endswith('-wal'):
+            return SimpleNamespace(returncode=0, stdout=b'wal', stderr=b'')
+        reason = 'Permission denied' if problem == 'denied' else 'No such file or directory'
+        return SimpleNamespace(returncode=1, stdout=b'', stderr=f'head: {path}: {reason}'.encode())
+
+    result = supplement_tradplus_config(
+        fields(_tradplus_config_candidate=problem == 'configured'), 'adb', '10001', runner=run)
+    assert bool(result.get('_tradplus_config_incomplete')) == (problem is not None)
+    if problem is None:
+        assert result['_tradplus_config_read'].startswith('已确认目标包无 TradPlus')
 
 
 def test_hot_rollback_journal_never_uses_in_progress_database(tmp_path):

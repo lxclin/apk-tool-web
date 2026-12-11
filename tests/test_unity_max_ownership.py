@@ -35,6 +35,7 @@ def fixture():
         line('ZGSDK.AutoDetector: LevelPlay:', second=40, tag='[ZG:I]'),
         line('ZGSDK.AutoDetector: 插屏聚合id: level-inter', second=40, tag='[ZG:I]'),
         line('ZGSDK.AutoDetector: 激励视频聚合id: level-reward', second=40, tag='[ZG:I]'),
+        line('ZGSDK.AutoDetector: 日志分析:', second=40, tag='[ZG:I]'),
     ]
 
 

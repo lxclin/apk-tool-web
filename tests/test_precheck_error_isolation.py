@@ -109,7 +109,7 @@ def test_one_package_program_error_does_not_stop_later_precheck_or_handoff(monke
         return good(*args,**kw)
     method.side_effect=fail_once
     a._on_start_batch_precheck(start_automation_after=True)
-    assert statuses=={'0':'自动化检测异常','1':'启动正常'}
+    assert statuses['0'].startswith('预检程序异常：AttributeError:') and statuses['1']=='启动正常'
     assert op.counts()['needs_review']==1 and op.counts()['pending']==1
     a._start_automation_after_precheck.assert_called_once_with(op)
     cleanup.assert_called_once_with('com.example.app0')
@@ -129,7 +129,7 @@ def test_deferred_download_program_error_is_also_isolated(monkeypatch,tmp_path):
     a._launch_check_after_install.side_effect=launch
     monkeypatch.setattr('gui.open_google_play_page',lambda value:(True,'ok',None))
     a._on_start_batch_precheck(start_automation_after=True)
-    assert statuses=={'0':'启动正常','1':'自动化检测异常','2':'启动正常'}
+    assert statuses=={'0':'启动正常','1':'预检程序异常：RuntimeError: deferred launch error','2':'启动正常'}
     a._start_automation_after_precheck.assert_called_once_with(op)
     cleanup.assert_called_once_with('com.example.app1')
 
@@ -139,7 +139,7 @@ def test_failed_cleanup_stops_batch_instead_of_starting_another_app(monkeypatch,
     a._launch_check_after_install.side_effect=RuntimeError('program error')
     cleanup.return_value=(False,'device offline')
     a._on_start_batch_precheck(start_automation_after=True)
-    assert statuses['0']=='自动化检测异常' and statuses['1']=='待处理'
+    assert statuses['0']=='预检程序异常：RuntimeError: program error' and statuses['1']=='待处理'
     a._start_automation_after_precheck.assert_not_called()
 
 
@@ -159,5 +159,5 @@ def test_program_exception_is_reviewable_in_asana_and_not_a_daily_business_failu
     status,terminal=classify_precheck_workflow_status([{'text':text}])
     # Stop this workflow attempt until reset/retry; this is not a business
     # rejection and is excluded from the daily failure/blacklist totals.
-    assert status=='自动化检测异常' and terminal
+    assert status=='预检程序异常：AttributeError' and terminal
     assert classify_task_comments('com.demo',[DailyComment(text)])['aggregation_state']=='review'

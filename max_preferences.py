@@ -19,9 +19,32 @@ _KEY_CACHE = {}
 _KEY_CHARS = re.compile(rb'[A-Za-z0-9_\-]{86}')
 
 
+def max_device_read(run, args):
+    """Use the existing shell privileges when the device has no su binary."""
+    mode, *command = args
+    response = run([mode, 'su', '0', *command])
+    for stream in (response.stdout, getattr(response, 'stderr', '')):
+        if isinstance(stream, bytes):
+            stream = stream[:256].decode(errors='replace')
+        if re.match(r'^(?:[^\r\n]*?sh: )?su: (?:inaccessible or )?not found\b', stream or ''):
+            response = run(args)
+            break
+    if response.returncode:
+        raise ValueError('configuration_file_unavailable')
+    return response.stdout
+
+
 def _explicit_max(fields):
     return bool(re.match(r'^(?:MAX|AppLovin(?:\s+MAX)?)\s*聚合(?:$|[（(\s])',
                          str(fields.get('最终判断') or '').strip(), re.I))
+
+
+def overlapping_max_units(fields):
+    if not _explicit_max(fields):
+        return set()
+    interstitial = set(re.split(r'[,，\s]+', fields.get('插屏聚合id') or ''))
+    rewarded = set(re.split(r'[,，\s]+', fields.get('激励视频聚合id') or ''))
+    return (interstitial & rewarded) - {''}
 
 
 def parse_max_preferences(raw):
@@ -35,6 +58,7 @@ def parse_max_preferences(raw):
     timestamp = 0
     mediation_signal = False
     non_max = False
+    init_records = {}
     visited = 0
     def visit(value, depth=0):
         nonlocal non_max, mediation_signal, visited
@@ -72,12 +96,43 @@ def parse_max_preferences(raw):
             if text.strip() and text.strip().casefold() != 'max':non_max = True
         if node.tag == 'string' and text.lstrip().startswith(('{','[')):
             value = json.loads(text)
+            if name in {'com.applovin.sdk.mediation.auto_init_adapters',
+                        'com.applovin.sdk.mediation.signal_providers'} and isinstance(value, dict):
+                if name in init_records:
+                    raise ValueError('MAX 初始化配置重复')
+                init_records[name] = value
             if ('mediation' in name and any(k in name for k in ('adapter','signal_providers','last_mediated'))
                     and isinstance(value,(dict,list)) and value):mediation_signal = True
             visit(value)
     if sum(map(len,ids.values())) > 32:
         raise ValueError('MAX 候选数量超过限制')
-    return {'timestamp':timestamp, 'mediation_signal':mediation_signal, 'non_max':non_max, 'ad_units':ids}
+    parsed = {'timestamp':timestamp, 'mediation_signal':mediation_signal, 'non_max':non_max, 'ad_units':ids}
+    init = init_records.get('com.applovin.sdk.mediation.auto_init_adapters', {})
+    signals = init_records.get('com.applovin.sdk.mediation.signal_providers', {})
+    mcode = signals.get('mcode')
+    stamp = re.match(r'^2!v3!\d+\.(\d{13})!', mcode) if isinstance(mcode, str) else None
+    def adapters(value):
+        return {row['class'] for row in value if isinstance(row, dict)
+                and row.get('is_testing') is not True
+                and isinstance(row.get('class'), str)
+                and re.fullmatch(r'com\.applovin\.mediation\.adapters\.[A-Za-z0-9_$]+', row['class'])} if isinstance(value, list) else set()
+    initialized = adapters(init.get('auto_init_adapters'))
+    bidding = adapters(signals.get('signal_providers'))
+    paired = init.get('status') == 200 and init.get('mcode') == mcode and len(initialized & bidding) >= 2
+    # New SDKs may remove auto_init_adapters after consuming it. A successful
+    # multi-network MAX signal response tied to the canonical mediation server
+    # still proves the SDK's aggregator configuration, not an ad display.
+    urls = signals.get('serr_urls')
+    canonical = isinstance(urls, list) and any(isinstance(url, str) and re.fullmatch(
+        r'https://prod-mediate-events\.applovin\.com/1\.0/event/serr\?[^\s]+', url) for url in urls)
+    if (not non_max and signals.get('status') == 200 and stamp
+            and (paired or not init and canonical and len(bidding) >= 2)):
+        # Do not export the opaque mcode/token. Only retain safe provenance.
+        parsed['max_initialization'] = {'response_at_ms': int(stamp[1]),
+            'adapter_classes': sorted(initialized & bidding if paired else bidding),
+            'source': ('same-session MAX auto_init_adapters + signal_providers' if paired else
+                       'MAX multi-network signal response + canonical mediation endpoint')}
+    return parsed
 
 
 def apply_max_preferences(fields, files, package):
@@ -166,6 +221,10 @@ def _applovin_key_like(raw):
         return False
 
 
+class StaticKeyUnavailable(ValueError):
+    """A completely read APK has no uniquely supported SDK Key."""
+
+
 def extract_applovin_key_from_apk(apk_path):
     """唯一命中才返回 key；缺失、多个候选或 dex 异常一律 fail closed。"""
     with zipfile.ZipFile(apk_path) as apk:
@@ -183,11 +242,11 @@ def extract_applovin_key_from_apk(apk_path):
                 if _applovin_key_like(raw):
                     candidates.add(raw.decode('ascii'))
         if not dexes:
-            raise ValueError('APK 内没有引用 AppLovin 的 dex')
+            raise StaticKeyUnavailable('APK 内没有引用 AppLovin 的 dex')
         if not candidates:
-            raise ValueError('APK 内没有 SDK Key 候选（如 Unity IL2CPP 字面量不在 dex）')
+            raise StaticKeyUnavailable('APK 内没有 SDK Key 候选（如 Unity IL2CPP 字面量不在 dex）')
         if len(candidates) > 1:
-            raise ValueError('SDK Key 候选不唯一')
+            raise StaticKeyUnavailable('SDK Key 候选不唯一')
         return candidates.pop()
 
 
@@ -233,32 +292,48 @@ def supplement_applovin_sdk_key_static(fields, adb, uid, *, runner=subprocess.ru
         if len(paths) != 1:
             raise ValueError('安装路径不唯一')
         path = paths[0]
-        size, _ = read_apk_file_info(run, path, with_identity=False)
+        size, stamp = read_apk_file_info(run, path, with_identity=True)
         if not 0 < size <= 256 * 1024 * 1024:
             raise ValueError('APK 大小超过限制')
         serial = run(['get-serialno']).strip()
-        cache_key = (adb, serial, uid, package, path, size)
-        cached = _KEY_CACHE.get(cache_key)
+        if not re.fullmatch(r'[A-Za-z0-9_.:-]+', serial) or serial in {'unknown', 'offline'}:
+            raise ValueError('设备身份未确认')
+        cache_key = (adb, serial, uid, package, path, size, stamp)
+        cached = _KEY_CACHE.get(cache_key) if stamp else None
         if cached and time.monotonic() - cached[0] < 60:
-            key = cached[1]
+            key, reason = cached[1:]
+            if reason:
+                fields['_applovin_key_static_read'] = 'MAX SDK Key 静态兜底未完成：' + reason + '（同一安装包分析缓存）'
+                return fields
         else:
+            reason = ''
             with tempfile.TemporaryDirectory(prefix='applovin-key-probe-') as tmp:
                 local = Path(tmp) / 'base.apk'
                 run(['pull', path, str(local)], limit=25)
                 if local.stat().st_size != size:
                     raise ValueError('APK 复制大小不一致')
-                key = extract_applovin_key_from_apk(str(local))
+                try:
+                    key = extract_applovin_key_from_apk(str(local))
+                except StaticKeyUnavailable as exc:
+                    key, reason = '', str(exc)
+            if read_apk_file_info(run, path, with_identity=True) != (size, stamp):
+                raise ValueError('安装包在分析期间发生变化')
             if len(_KEY_CACHE) >= 8:
                 _KEY_CACHE.clear()
-            _KEY_CACHE[cache_key] = (time.monotonic(), key)
+            if stamp:
+                _KEY_CACHE[cache_key] = (time.monotonic(), key, reason)
+            if reason:
+                fields['_applovin_key_static_read'] = 'MAX SDK Key 静态兜底未完成：' + reason
+                return fields
         fields['AppLovin SDK Key'] = key
         fields['_applovin_key_static_read'] = '已从安装包 dex 提取唯一 SDK Key 常量（86字符 base64url 解码 64 字节）'
         fields.setdefault('广告ID来源详情', {})['AppLovin SDK Key'] = {
             'platform': 'max', 'package': package, 'path': path,
             'source': 'classes*.dex 字符串表唯一 base64url(64B) 常量',
             'confidence': '静态候选，需回放验证'}
-    except (ValueError, TypeError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError):
-        fields['_applovin_key_static_read'] = 'MAX SDK Key 静态兜底未完成（无唯一候选、不可读或超时）'
+    except (ValueError, TypeError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        fields['_applovin_key_static_read'] = 'MAX SDK Key 静态兜底未完成：' + reason[:160]
     return fields
 
 
@@ -267,10 +342,12 @@ def supplement_max_preferences(fields, adb, uid, *, runner=subprocess.run):
             or fields.get('_runtime_code') or fields.get('_aggregation_evidence_conflict') or fields.get('_max_non_max_evidence')
             or all(fields.get(k) for k in ('插屏聚合id','激励视频聚合id'))):return fields
     deadline = time.monotonic()+8
-    def run(args):
+    def invoke(args):
         budget = deadline-time.monotonic()
         if budget<=0:raise ValueError('MAX 补查超时')
-        r=runner([adb,*args],capture_output=True,text=True,timeout=min(2,budget))
+        return runner([adb,*args],capture_output=True,text=True,timeout=min(2,budget))
+    def run(args):
+        r=invoke(args)
         if r.returncode:raise ValueError('MAX 配置不可读')
         return r.stdout
     try:
@@ -278,12 +355,14 @@ def supplement_max_preferences(fields, adb, uid, *, runner=subprocess.run):
         packages=[p for p,u in rows if not u or u==str(uid)]
         if len(packages)!=1:raise ValueError('UID 未唯一对应包名')
         package=packages[0];folder=f'/data/user/{int(uid)//100000}/{package}/shared_prefs'
-        names=[s for s in run(['shell','su','0','ls','-1',folder]).splitlines() if re.fullmatch(r'com\.applovin\.sdk\.preferences[A-Za-z0-9_.-]*\.xml',s)]
+        if fields.get('_detector_package') not in (None, '', package):
+            raise ValueError('MAX 配置包名与检测报告不一致')
+        names=[s for s in max_device_read(invoke, ['shell','ls','-1',folder]).splitlines() if re.fullmatch(r'com\.applovin\.sdk\.preferences[A-Za-z0-9_.-]*\.xml',s)]
         if not names or len(names)>4:raise ValueError('配置缺失或超过扫描上限')
         files={}
         for name in names:
-            files[name]={'xml':run(['exec-out','su','0','head','-c','1048577',folder+'/'+name]),
-                         'mtime':int(run(['shell','su','0','stat','-c','%Y',folder+'/'+name]).strip())}
+            files[name]={'xml':max_device_read(invoke, ['exec-out','head','-c','1048577',folder+'/'+name]),
+                         'mtime':int(max_device_read(invoke, ['shell','stat','-c','%Y',folder+'/'+name]).strip())}
         return apply_max_preferences(fields,files,package)
     except (ValueError,TypeError,OSError,ET.ParseError,subprocess.SubprocessError):
         fields['_max_prefs_read']='MAX 配置补查未完成（不可读、格式不支持、归属不唯一或超时）'

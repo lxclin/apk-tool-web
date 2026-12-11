@@ -9,10 +9,28 @@ from daily_summary import (
     classify_issue_reason,
     comments_for_date,
     concise_issue_reason,
+    generate_daily_asana_panda_issues,
     generate_daily_asana_summary,
     render_daily_summary,
     summarize_issue_reasons,
 )
+
+
+@pytest.mark.parametrize('code', ['DETECTION_REPORT_INCOMPLETE', 'DETECTION_SUPPLEMENT_FAILED'])
+def test_incomplete_parameter_review_keeps_replay_success_until_explicit_reset(code):
+    from auto_asana.main import classify_precheck_workflow_stages
+
+    success = '【APK Tool 自动化适配：AGGREGATION_REPLAY_SUCCESS】\n聚合适配完成'
+    review = f'【APK Tool 自动化适配：{code}】\n本轮参数复检未完成'
+    recheck = '【APK Tool 自动化适配：RECHECK_REQUESTED】\n用户指定重试'
+    stories = [{'text': text} for text in (success, review)]
+    stages = classify_precheck_workflow_stages(stories)
+    assert stages.workflow_status == stages.final_business_status == '聚合适配成功'
+    assert classify_task_comments('com.demo', [DailyComment(success), DailyComment(review)])['aggregation_state'] == 'success'
+
+    stages = classify_precheck_workflow_stages([{'text': text} for text in (success, recheck, review)])
+    assert stages.workflow_status != '聚合适配成功'
+    assert classify_task_comments('com.demo', [DailyComment(text) for text in (success, recheck, review)])['aggregation_state'] == 'review'
 
 
 def test_comments_are_filtered_in_shanghai_timezone():
@@ -85,7 +103,7 @@ def test_untriggered_replay_is_review_not_adaptation_failure():
     assert "0个聚合适配问题" in summary
 
 
-def test_single_format_replay_success_counts_as_aggregation_success():
+def test_single_format_replay_success_retains_which_format_is_unverified():
     result = classify_task_comments(
         "com.demo",
         [DailyComment(
@@ -95,8 +113,12 @@ def test_single_format_replay_success_counts_as_aggregation_success():
         )],
     )
 
-    assert result["aggregation_state"] == "success"
-    assert result["aggregation_reason"] == ""
+    assert result["aggregation_state"] == "partial_success"
+    assert result["aggregation_reason"] == "插屏广告：回放成功；激励视频：未观察到目标广告请求，未验证"
+    summary = render_daily_summary(date(2026, 12, 10), ["com.full"], [], [],
+        partial_successes=[{"package_name": "com.demo", "reason": result["aggregation_reason"]}])
+    assert "1个聚合回放全部通过\ncom.full" in summary
+    assert "1个聚合回放部分通过\ncom.demo：插屏广告：回放成功" in summary
 
 
 def test_unverified_replay_is_review_not_not_adapted():
@@ -223,11 +245,6 @@ def test_structured_automation_comment_extracts_terminal_reason():
             "LOGCAT_ENDED",
             "聚合广告回放失败，失败原因：Logcat 监听进程已提前结束",
             "聚合回放失败（Logcat监听提前结束），暂不适配",
-        ),
-        (
-            "AUTOMATION_FAILED",
-            "自动化执行失败: unexpected keyword argument 'status'",
-            "自动化适配失败，暂不适配",
         ),
     ],
 )
@@ -610,6 +627,105 @@ def test_generate_reads_date_section_and_comments():
     assert result["action_success_count"] == 1
     assert result["action_issue_count"] == 0
     assert "com.demo" in result["text"]
+
+
+def test_panda_report_pairs_separate_tag_with_issue_in_shanghai_date():
+    client = MagicMock()
+    client.sections.get_sections_for_project.return_value = [{"gid": "12", "name": "12.1执行"}]
+    package = "com.example.game"
+    client.tasks.get_tasks_for_section.return_value = [{
+        "gid": "34", "name": f"聚合/动作适配{package}", "assignee": {"name": "Rain"},
+    }]
+    tag = '<a data-asana-type="user" data-asana-gid="7">@panda</a>'
+    client.stories.get_stories_for_task.return_value = [
+        {"gid": "58", "resource_subtype": "comment_added", "created_at": "2026-12-01T16:01:00Z",
+         "text": "应用闪退", "html_text": f"<body>应用闪退 {tag}</body>"},
+        {"gid": "57", "resource_subtype": "comment_added", "created_at": "2026-11-30T16:01:00Z",
+         "text": "https://app.asana.com/0/profile/7", "html_text": f"<body>{tag}</body>"},
+        {"gid": "56", "resource_subtype": "follower_added", "created_at": "2026-11-30T16:00:30Z",
+         "text": "系统事件"},
+        {"gid": "55", "resource_subtype": "comment_added", "created_at": "2026-11-30T16:00:00Z",
+         "text": "聚合回放失败，暂不适配，还需要排查"},
+    ]
+
+    result = generate_daily_asana_panda_issues(client, "99", date(2026, 12, 1))
+
+    assert result["issue_count"] == 1
+    assert result["text"] == (
+        f"12.1 rain {package}聚合/动作适配{package} 聚合回放失败，暂不适配\n\n"
+        "https://app.asana.com/0/99/34/55/f"
+    )
+
+
+@pytest.mark.parametrize("text, html, expected", [
+    ("登录失败，请排查", '<body>登录失败 <a data-asana-type="user">@Panda</a></body>', True),
+    ("https://app.asana.com/0/profile/7登录失败", '<body><a data-asana-type="user">@panda</a>登录失败</body>', True),
+    ("动作适配失败 @Panda", None, True),
+    ("动作适配失败 @PandaTeam", None, False),
+    ("登录失败 @panda", "<body>登录失败 @panda</body>", False),
+    ("回放失败", '<body>回放失败 <a data-asana-type="task">@panda</a></body>', False),
+    ("聚合适配通过 @panda", None, False),
+    ("没有异常 @panda", None, False),
+    ("登录失败已修复，异常已解决 @panda", None, False),
+])
+def test_panda_report_requires_an_issue_and_the_exact_mention(text, html, expected):
+    client = MagicMock()
+    client.sections.get_sections_for_project.return_value = [{"gid": "12", "name": "12.1执行"}]
+    client.tasks.get_tasks_for_section.return_value = [{"gid": "34", "name": "聚合/动作适配com.demo"}]
+    client.stories.get_stories_for_task.return_value = [{
+        "gid": "55", "type": "comment", "created_at": "2026-12-01T09:00:00Z",
+        "text": text, "html_text": html, "created_by": {"name": "Snow"},
+    }]
+
+    result = generate_daily_asana_panda_issues(client, "99", date(2026, 12, 1))
+
+    assert result["issue_count"] == int(expected)
+    if expected:
+        assert result["text"].startswith("12.1 snow com.demo")
+    else:
+        assert result["text"] == ""
+
+
+@pytest.mark.parametrize("updates, expected", [
+    (["补充了回放日志", "@panda 帮忙看一下"], 1),
+    (["@panda 帮忙看一下", "已修复"], 0),
+    (["复测通过", "@panda 麻烦看下"], 0),
+    (["补充日志", "已上传截图", "补充录屏", "@panda 帮忙看一下"], 0),
+    (["谢谢 @panda"], 0),
+])
+def test_panda_report_uses_nearby_review_requests_and_stops_at_resolution(updates, expected):
+    client = MagicMock()
+    client.sections.get_sections_for_project.return_value = [{"gid": "12", "name": "12.1执行"}]
+    client.tasks.get_tasks_for_section.return_value = [{"gid": "34", "name": "聚合/动作适配com.demo"}]
+    client.stories.get_stories_for_task.return_value = [
+        {"gid": str(index), "type": "comment", "created_at": f"2026-12-01T09:0{index}:00Z", "text": text}
+        for index, text in enumerate(["聚合回放失败，暂不适配", *updates], start=1)
+    ]
+    result = generate_daily_asana_panda_issues(client, "99", date(2026, 12, 1))
+    assert result["issue_count"] == expected
+    if expected:
+        assert result["text"].endswith("/34/1/f")
+
+
+def test_panda_report_retries_only_failed_tasks_and_preserves_order():
+    client = MagicMock()
+    client.sections.get_sections_for_project.return_value = [{"gid": "12", "name": "12.1执行"}]
+    first = {"gid": "34", "name": "聚合/动作适配com.first"}
+    second = {"gid": "35", "name": "聚合/动作适配com.second"}
+    client.tasks.get_tasks_for_section.return_value = [first, second]
+    issue = [{"gid": "56", "type": "comment", "created_at": "2026-12-01T09:00:00Z", "text": "登录失败 @panda"}]
+    client.stories.get_stories_for_task.side_effect = [TimeoutError(), issue, issue]
+    target_date = date(2026, 12, 1)
+
+    partial = generate_daily_asana_panda_issues(client, "99", target_date)
+    assert (partial["read_count"], partial["issue_count"], partial["failed_tasks"]) == (1, 1, [first])
+    complete = generate_daily_asana_panda_issues(client, "99", target_date, previous=partial)
+
+    assert [call.args[0] for call in client.stories.get_stories_for_task.call_args_list] == ["34", "35", "34"]
+    client.tasks.get_tasks_for_section.assert_called_once()
+    assert (complete["read_count"], complete["issue_count"], complete["failed_tasks"]) == (2, 2, [])
+    assert complete["text"].index("com.first") < complete["text"].index("com.second")
+    assert partial["failed_tasks"] == [first]
 
 
 def test_platform_conflict_is_review_instead_of_business_rejection():

@@ -4,9 +4,48 @@ import os
 import subprocess
 import sys
 import time
-from unittest.mock import patch
+from threading import Lock
+from unittest.mock import Mock, patch
 import pytest
 from automation_log_archive import RawLogArchive, cleanup_archives
+
+
+@pytest.mark.parametrize('marker', ['开始聚合平台检测', '开始自动化聚合平台检测'])
+def test_archive_exposes_both_detector_round_markers(marker):
+    start = f'12-02 17:11:28.972 4995 5983 I [ZG:I] : ZGSDK.AutoDetector: {marker}...'
+    tail = '12-02 17:12:58.889 4995 5216 I [ZG:I] : ZGSDK.AutoDetector: 日志分析:'
+    archive = SimpleNamespace(_lock=Lock(), _lines=['previous process callback', start, tail])
+    assert RawLogArchive.detection_lines(archive) == [start, tail]
+
+
+def test_save_current_automation_log_as_utf8(tmp_path):
+    from gui import APKToolApp
+
+    destination = tmp_path / '适配日志.txt'
+    log = '[10:00:00] 广告回放待验证\n'
+    app = SimpleNamespace(
+        automation_log_text=Mock(get=Mock(return_value=log)),
+        root=Mock(), status_label=Mock(),
+    )
+    with patch('gui.filedialog.asksaveasfilename', return_value=str(destination)):
+        APKToolApp._automation_save_current_log(app)
+
+    app.automation_log_text.get.assert_called_once_with('1.0', 'end-1c')
+    assert destination.read_bytes() == log.encode('utf-8')
+    assert str(destination) in app.status_label.config.call_args.kwargs['text']
+
+
+def test_open_automation_log_directory_uses_report_store_parent(tmp_path):
+    from gui import APKToolApp
+
+    report_dir = tmp_path / 'Application Support' / 'APK Tool' / 'automation_reports'
+    archive_dir = report_dir.with_name('automation_logs')
+    with patch('gui.AUTOMATION_REPORT_DIR', str(report_dir)), \
+            patch('gui.sys.platform', 'darwin'), patch('gui.subprocess.Popen') as open_folder:
+        APKToolApp._automation_open_log_directory(SimpleNamespace(root=Mock()))
+
+    assert archive_dir.is_dir()
+    open_folder.assert_called_once_with(['open', str(archive_dir)])
 
 
 def test_raw_capture_bounded_and_associated_with_report(tmp_path):
@@ -27,6 +66,49 @@ def test_raw_capture_bounded_and_associated_with_report(tmp_path):
     assert Path(result['path']).parent == tmp_path / 'automation_logs' / '2026-10-15'
     assert commands == [['adb', '-s', 'test-device', 'logcat', '--uid', '10360', '-v', 'threadtime', '-T', '1']]
     assert '-c' not in commands[0]
+
+
+def test_manual_runs_keep_requests_failures_and_displays_in_separate_files(tmp_path):
+    real_popen = subprocess.Popen
+    commands = []
+    bodies = []
+    for pid in ('1234', '4321'):
+        lines = [f'12-10 16:36:08.353 {pid} 100 D [ZG:D] : ZGSDK.mediationEvent: '
+                 f'mediation_call_status extra = {{"adType":"{kind}","status":"{status}"}}\n'
+                 for kind in ('interstitial', 'reward')
+                 for status in ('load_start', 'load_failed', 'display_success')]
+        bodies.append(''.join(lines).encode())
+
+    def query(args, **kwargs):
+        stdout = ('12-10 16:36:08.352502001\n' if args[4].startswith('date')
+                  else 'package:com.demo uid:10360\n')
+        return SimpleNamespace(returncode=0, stdout=stdout)
+
+    def child(args, **kwargs):
+        payload = bodies[len(commands)]
+        commands.append(args)
+        return real_popen([sys.executable, '-c', 'import sys,time; '
+                           f'sys.stdout.buffer.write({payload!r});sys.stdout.flush();time.sleep(30)'],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    paths = []
+    with patch('automation_log_archive.subprocess.run', side_effect=query), \
+            patch('automation_log_archive.subprocess.Popen', side_effect=child):
+        for payload in bodies:
+            rec = RawLogArchive.for_manual_replay(
+                'adb', '10360', tmp_path/'automation_reports', 'com.demo', device_serial='g99')
+            try:
+                wait_for(lambda: rec.bytes == len(payload))
+            finally:
+                result = rec.stop()
+            path = Path(result['path'])
+            assert path.read_bytes() == payload
+            assert path.parent.parent == tmp_path/'automation_logs'
+            assert '_manual_g99_' in path.name
+            paths.append(path)
+    assert paths[0] != paths[1]
+    assert all(command[-2:] == ['-T', '12-10 16:36:08.352'] and '-c' not in command
+               for command in commands)
 
 
 @pytest.mark.parametrize('output', ['package:com.demo uid:10360\npackage:com.other uid:10360\n', 'package:com.other uid:10360\n', ''])
@@ -65,7 +147,6 @@ def test_stop_terminates_idle_process_and_finalizes_file(tmp_path):
 
 def test_gui_archive_failure_is_reported_without_failing_adaptation():
     from gui import APKToolApp
-    from unittest.mock import Mock
     app = SimpleNamespace(_automation_report_path='/tmp/report.json', _automation_raw_log_archive=None,
                           _automation_current_package_name=lambda: 'com.demo',
                           _automation_report_event=Mock(), _safe_after=Mock(), _automation_log=Mock())
@@ -76,7 +157,6 @@ def test_gui_archive_failure_is_reported_without_failing_adaptation():
 
 def test_gui_stops_recorder_and_records_archive_metadata():
     from gui import APKToolApp
-    from unittest.mock import Mock
     recorder = Mock()
     recorder.stop.return_value = {'path':'/tmp/raw.logcat.log','status':'stopped','bytes':42}
     app = SimpleNamespace(_automation_raw_log_archive=recorder, _automation_report_event=Mock())

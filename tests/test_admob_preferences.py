@@ -1,5 +1,6 @@
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 import pytest
@@ -169,12 +170,72 @@ def test_pb_requires_nonempty_adapter_list(adapters):
 
 
 def test_pb_mediation_config_alone_is_not_evidence():
-    # 其他聚合把 AdMob 当网络时 mediation_config 照常有内容，但没有 adapter_settings。
+    # Arbitrary legacy config names are not the supported GMA network schema.
     body = pb_config()
     for u in body['ad_unit_id_settings']:
         del u['adapter_settings']
         u['mediation_config'] = {'ad_networks': [{'adapter_class_names': ['com.example.Adapter']}]}
     assert not any(parse_admob_pb(pb_bytes(body), APP)['ad_units'].values())
+
+
+@pytest.mark.parametrize('key', ['adapters', 'rtb_adapters'])
+def test_pb_gma_per_unit_network_schema_is_supported(key):
+    body = config()
+    for row in body['ad_unit_id_settings']:
+        row['mediation_config'] = {'ad_networks': [{key: ['com.google.ads.mediation.admob.AdMobAdapter']}]}
+    parsed = parse_admob_pb(pb_bytes(body), APP)
+    assert parsed['ad_units'] == {'插屏聚合id': [INTER], '激励视频聚合id': [REWARD]}
+    assert parsed['ad_unit_evidence'][INTER] == ['mediation_config.ad_networks']
+
+
+@pytest.mark.parametrize('change', ['root_only', 'false_marker', 'wrong_publisher',
+    'open_ad', 'empty_networks', 'string_adapters', 'foreign_adapter'])
+def test_pb_network_schema_does_not_accept_unverified_or_wrong_format_units(change):
+    body = config()
+    body['adapter_settings'] = [{'adapter_class_name': 'root-only'}]
+    for row in body['ad_unit_id_settings']:
+        row['mediation_config'] = {'ad_networks': [{'adapters': ['com.google.ads.mediation.admob.AdMobAdapter']}]}
+        if change == 'root_only': row.pop('mediation_config')
+        if change == 'false_marker': row['is_mediation'] = 'true'
+        if change == 'wrong_publisher': row['ad_unit_id'] = row['ad_unit_id'].replace('2168678535449922', '0000000000000000')
+        if change == 'open_ad': row['format'] = 'app_open_ad'
+        if change == 'empty_networks': row['mediation_config']['ad_networks'] = [{}]
+        if change == 'string_adapters': row['mediation_config']['ad_networks'][0]['adapters'] = 'com.google.ads.mediation.admob.AdMobAdapter'
+        if change == 'foreign_adapter': row['mediation_config']['ad_networks'][0]['adapters'] = ['com.other.Network']
+    assert not any(parse_admob_pb(pb_bytes(body), APP)['ad_units'].values())
+
+
+def test_pb_mixed_schema_type_conflict_is_rejected():
+    body = pb_config()
+    body['ad_unit_id_settings'][1].update(ad_unit_id=INTER,
+        adapter_settings=[], mediation_config={'ad_networks': [{'rtb_adapters': ['com.google.ads.mediation.unity.UnityMediationAdapter']}]})
+    with pytest.raises(ValueError, match='类型冲突'):
+        parse_admob_pb(pb_bytes(body), APP)
+
+
+def test_pb_network_schema_fallback_preserves_source_and_pending_validation():
+    body = config()
+    for row in body['ad_unit_id_settings']:
+        row['mediation_config'] = {'ad_networks': [{'adapters': ['com.google.ads.mediation.admob.AdMobAdapter']}]}
+    # Model su's zero exit status on a failed head read of absent admob.xml.
+    runner = fake_runner_paths({XML_PATH: b'head: /data/user/0/com.demo/shared_prefs/admob.xml: No such file or directory\n',
+                                PB_PATH: pb_bytes(body)})
+    fields = {'最终判断': 'AdMob聚合'}
+    supplement_admob_preferences(fields, 'adb', '10360', runner=runner)
+    assert fields['插屏聚合id'] == INTER and fields['激励视频聚合id'] == REWARD
+    assert fields['_admob_prefs_pending_validation']
+    assert 'mediation_config.ad_networks' in fields['广告ID来源详情']['插屏聚合id']['source']
+    assert detection_field_issue(fields)[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+
+
+def test_admob_network_fixture_extracts_target_formats_only():
+    # Synthetic identifiers in a representative per-unit settings structure.
+    body = json.loads((Path(__file__).parent / 'fixtures/drama_dollar_admob_app_settings.json').read_text())
+    parsed = parse_admob_pb(pb_bytes(body))
+    assert parsed['ad_units'] == {
+        '插屏聚合id': ['ca-app-pub-1111222233334401/1000000003'],
+        '激励视频聚合id': ['ca-app-pub-1111222233334401/1000000001']}
+    assert len(parsed['ad_unit_evidence']) == 2
 
 
 def test_pb_app_id_conflict_and_bad_wire_rejected():
@@ -233,6 +294,28 @@ def test_pb_su_fallback_after_runas_fails():
     assert fields['广告ID来源详情']['激励视频聚合id']['path'] == PB_PATH
 
 
+def test_exec_out_zero_status_runas_error_continues_to_root_pb():
+    data = pb_bytes(pb_config())
+    calls = []
+    def run(args, **kw):
+        calls.append(args)
+        if '--uid' in args:
+            output = 'package:com.demo uid:10360\n'
+        elif 'run-as' in args:
+            output = 'run-as: package not debuggable: com.demo\n'
+        elif args[-1] == XML_PATH:
+            output = 'head: '+XML_PATH+': No such file or directory\n'
+        else:
+            assert 'su' in args and args[-1] == PB_PATH
+            return SimpleNamespace(returncode=0, stdout=data)
+        return SimpleNamespace(returncode=0, stdout=output if kw.get('text') else output.encode())
+    fields = {'最终判断': 'admob聚合（自动化检测确认）'}
+    supplement_admob_preferences(fields, 'adb', '10360', runner=run)
+    assert fields['插屏聚合id'] == INTER and fields['激励视频聚合id'] == REWARD
+    assert fields['_admob_prefs_pending_validation']
+    assert any('su' in cmd and cmd[-1] == PB_PATH for cmd in calls)
+
+
 def test_pb_no_units_keeps_verdict_untouched():
     body = pb_config()
     for u in body['ad_unit_id_settings']:
@@ -286,13 +369,29 @@ def test_complete_explicit_admob_keeps_ids_and_submission_state():
     assert fields['_admob_prefs_candidate']
 
 
-def test_other_platform_hint_keeps_platform_empty_and_retains_separate_candidates():
-    fields = {'最终判断':'未检测到主要聚合平台','_topon_config_candidate':True}
+def test_topon_static_hints_keep_admob_candidates_visible_and_eligible_for_trial():
+    from admob_preferences import admob_preference_candidate_rows
+    from multi_mediation import admob_preferences_trial
+
+    fields = {'最终判断': '未检测到主要聚合平台', '初始Activity': 'com.demo.Main', '归因平台': 'Adjust',
+              '_topon_config_candidate': True, '_topon_sdk_candidate': True,
+              '_detector_package': 'com.demo', '_autodetector_report_complete': True,
+              '_admob_config_app_id': APP}
     supplement_admob_preferences(fields, 'adb', '10360', runner=fake_runner(config()))
     assert fields['最终判断'] == '未检测到主要聚合平台'
     assert not fields.get('插屏聚合id')
     assert fields['_admob_prefs_ad_units']['插屏聚合id'] == [INTER]
     assert detection_field_issue(fields)[0] == 'AGGREGATION_RESULT_INCOMPLETE'
+    assert admob_preference_candidate_rows(fields) == [('AdMob 插屏候选', INTER), ('AdMob 激励视频候选', REWARD)]
+    known, trials = admob_preferences_trial(fields, 'com.demo')
+    assert known == {'admob': {'插屏聚合id': INTER, '激励视频聚合id': REWARD}}
+    assert trials[0][1]['插屏聚合id'] == INTER and trials[0][1]['_admob_prefs_trial']
+
+
+def test_config_uid_must_match_detector_package():
+    fields = {'_detector_package': 'com.other.app'}
+    supplement_admob_preferences(fields, 'adb', '10360', runner=fake_runner(config()))
+    assert not fields.get('_admob_prefs_candidate')
 
 
 @pytest.mark.parametrize('raw', ['<map/>', 'x', '<map><string name="app_settings_json">[]</string></map>', '<map><string name="app_settings_json">{}</string><string name="app_settings_json">{}</string></map>', 'x' * (1024*1024+1)])

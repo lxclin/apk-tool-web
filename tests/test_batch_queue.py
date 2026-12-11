@@ -1,8 +1,8 @@
 """Exercise the scheduler without importing the desktop app or touching ADB."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import sys
 import subprocess
 
@@ -56,6 +56,7 @@ class Host:
         self._automation_set_status = Mock()
         self._automation_log = Mock()
         self._automation_report_event = Mock()
+        self._automation_begin_report = Mock()
         self._automation_set_batch_stage = Mock()
         self._automation_finish_report = Mock()
         self._automation_set_running = Mock()
@@ -79,7 +80,8 @@ class Host:
         self.now = due
         return True
 
-    def _automation_switch_task_sync(self, item, t):
+    def _automation_switch_task_sync(self, item, t, *, defer_report=False):
+        self.trace.append(('switch', t.gid))
         self.current = t
         self._automation_task_outcome = ''
         self._automation_last_result_code = ''
@@ -90,7 +92,7 @@ class Host:
     def _automation_save_checkpoint(self, stage):
         self._automation_checkpoint['stage'] = stage
 
-    def _automation_task_blacklist_guard_sync(self, item, t):
+    def _automation_task_blacklist_guard_sync(self, item, t, *, recheck_delisted=False, defer_report=False):
         return True
 
     def _precheck_task_is_blacklisted(self, item, t):
@@ -132,6 +134,12 @@ class Host:
 
     def _automation_requeue_missing_package(self, message):
         self._automation_task_outcome = 'requeued'
+
+    def _automation_comment_review(self, code, message, status, *, write_comment=True):
+        self._automation_task_outcome = 'needs_review'
+        self._automation_last_result_code = code
+        self._automation_last_result_message = message
+        self.trace.append(('review', code, write_comment))
 
 
 def plan_for(host, tasks, **changes):
@@ -186,6 +194,77 @@ def test_retries_run_after_other_packages_without_counting_task_complete_twice()
     assert len([x for x in h.trace if x[0]=='finished'])==3
     assert h._automation_checkpoint['tasks'][0]['attempt']==1
     h._batch_reconcile_pending.assert_called_once_with(h.operation)
+
+
+def test_same_version_stage_stall_caps_real_attempts_at_two_and_persists_in_operation():
+    a, b = task('a'), task('b')
+    queued = [a, b, a, a]
+    host = Host(queued)
+
+    def behavior(t, attempt):
+        if t == b:
+            return True
+        host._automation_task_outcome = 'needs_review'
+        host._automation_last_result_code = 'DETECTION_REPORT_INCOMPLETE'
+        host._automation_fields = {'_detector_progress': {'phase': 'runtime_detection'}}
+        return False
+
+    host.behavior = behavior
+    service = replace(services(host), installed_version_code=lambda package, serial: '103')
+    run_batch_queue(host, plan_for(host, queued, device_profile={'serial': 'pixel'}), service)
+
+    assert [x[1] for x in host.trace if x[0] == 'detect'] == ['a', 'b', 'a']
+    assert [x[1] for x in host.trace if x[0] == 'cleanup'] == ['a', 'b', 'a']
+    assert [x[1] for x in host.trace if x[0] == 'switch'] == ['a', 'b', 'a', 'a', 'a']
+    assert sum(c.args[0] == 'parameter_retry_held' for c in host._automation_report_event.call_args_list) == 1
+    skipped = [(entry[1], entry[2]['outcome']) for entry in host.trace
+               if entry[0] == 'finished' and entry[2].get('finish_report') is False]
+    assert sorted(skipped) == [(0, 'needs_review'), (3, 'needs_review')]
+    host._automation_begin_report.assert_called_once_with('batch')
+    assert [call.args[1] for call in host._automation_finish_report.call_args_list].count('PARAMETER_RETRY_HELD') == 1
+    assert host.operation.counts()['needs_review'] == 1
+    assert '参数获取异常：1 个包，2 次' in host.operation.summary()
+    restored = BatchProgress(host.operation.state())
+    assert restored.parameter_hold(a.package_name, ('pixel', '103')) == 'DETECTION_REPORT_INCOMPLETE'
+    assert not restored.parameter_hold(a.package_name, ('pixel', '104'))
+    assert not restored.parameter_hold(a.package_name, ('other-device', '103'))
+
+
+def test_resumed_operation_coalesces_only_the_same_task_hold():
+    a = task('a')
+    replacement = replace(a, gid='replacement')
+    host = Host([a, replacement])
+    code = 'DETECTION_REPORT_INCOMPLETE'
+    identity = ('pixel', '103')
+    for _ in range(2):
+        host.operation.record_parameter_result(a.package_name, identity, code,
+            {'_detector_progress': {'phase': 'static_analysis'}})
+    assert host.operation.claim_parameter_hold_report(a, identity, code)
+    host.operation = BatchProgress(host.operation.state())
+    service = replace(services(host), installed_version_code=lambda package, serial: identity[1])
+
+    run_batch_queue(host, plan_for(host, [a, replacement], device_profile={'serial': identity[0]}), service)
+
+    assert not any(event[0] == 'detect' for event in host.trace)
+    host._automation_begin_report.assert_called_once_with('batch')
+    assert [call.args[1] for call in host._automation_finish_report.call_args_list] == ['PARAMETER_RETRY_HELD']
+    assert all(row['result'] == 'needs_review' for row in host._automation_checkpoint['tasks'])
+
+
+def test_explicit_detection_retry_can_run_despite_existing_hold():
+    a = task('a')
+    host = Host([a])
+    host._automation_checkpoint['tasks'][0].update(selected_retry_stage='detect', retry_requested=True)
+    for _ in range(2):
+        host.operation.record_parameter_result(a.package_name, ('pixel', '103'),
+            'DETECTION_SUPPLEMENT_FAILED', {'_supplement_failure': {'stage': 'appsflyer_key'}})
+
+    service = replace(services(host), installed_version_code=lambda package, serial: '103')
+    run_batch_queue(host, plan_for(host, [a], device_profile={'serial': 'pixel'}), service)
+
+    assert ('detect', 'a', 0) in host.trace
+    assert not host.operation.parameter_hold(a.package_name, ('pixel', '103'))
+    assert '参数获取异常：1 个包，2 次' in host.operation.summary()
 
 
 def test_ui_callbacks_observe_current_active_and_deferred_row_stages():
@@ -344,3 +423,31 @@ def test_delayed_wait_is_interruptible_without_sleeping_or_touching_device():
 def test_queue_module_can_be_imported_without_loading_gui_or_phone_dependencies():
     code="import sys,batch_queue; assert 'gui' not in sys.modules; assert 'tkinter' not in sys.modules; assert 'adb_pusher' not in sys.modules"
     subprocess.run([sys.executable,'-c',code],check=True,capture_output=True,timeout=5)
+
+
+def test_unexpected_exception_keeps_phase_and_reason_and_next_package_continues():
+    from gui import APKToolApp
+    from types import MethodType
+    tasks = [task('broken'), task('next')]
+    h = Host(tasks)
+    h._automation_precheck_item_id = ''
+    h._automation_stage_timeline = SimpleNamespace(phase='提取并校验聚合参数')
+    h._automation_current_task_gid = lambda: h.current.gid
+    h._automation_comment_failure = MethodType(APKToolApp._automation_comment_failure, h)
+    h._automation_comment_review = MethodType(APKToolApp._automation_comment_review, h)
+    def behavior(current, attempt):
+        if current.gid == 'broken':
+            raise TypeError("unexpected keyword argument 'status'")
+        return True
+    h.behavior = behavior
+    with patch('gui.add_automation_comment_once') as write:
+        run_batch_queue(h, plan_for(h, tasks), services(h))
+    args = write.call_args.args
+    assert args[2] == 'TOOL_EXECUTION_ERROR'
+    assert '提取并校验聚合参数' in args[3] and "TypeError: unexpected keyword argument 'status'" in args[3]
+    assert h.operation.counts()['needs_review'] == 1
+    assert h.operation.counts()['succeeded'] == 1
+    assert h.operation.counts()['failed'] == 0
+    assert h._automation_checkpoint['tasks'][0]['result'] == 'needs_review'
+    assert ('detect', 'next', 0) in h.trace
+    assert not any('自动化失败' in str(c) for c in h._automation_log.call_args_list)

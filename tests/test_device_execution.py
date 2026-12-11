@@ -86,3 +86,51 @@ def test_readonly_installed_check_and_completion_need_no_foreground_lease_withou
         a._poll_background_install_watch_once()
     a._apply_background_install_completion.assert_called_once()
     a._launch_check_after_install.assert_not_called()
+
+
+def test_stop_preserves_shared_pause_after_worker_exit_until_explicit_continue():
+    a, entry = app()
+    a._automation_pause_event = threading.Event()
+    a._automation_stop_event = threading.Event()
+    a._automation_running = a._automation_batch_active = True
+    for name in ('_automation_run_btn', '_automation_batch_btn', '_automation_health_btn',
+                 '_automation_replay_btn', '_automation_pause_btn', '_precheck_pause_btn',
+                 '_automation_stop_btn', '_precheck_auto_adapt_btn',
+                 '_automation_refresh_checkpoint_ui', '_automation_close_queue_alert',
+                 '_automation_set_status', '_automation_set_batch_stage', '_automation_log'):
+        setattr(a, name, Mock())
+
+    a._automation_stop()
+    a._automation_set_running(False)
+    assert a._automation_pause_event.is_set()
+    for button in (a._automation_pause_btn, a._precheck_pause_btn):
+        assert button.configure.call_args.kwargs['text'] == '继续队列'
+
+    with patch('gui.is_package_installed', return_value=True), patch('gui.build_asana_client'), \
+            patch('gui.add_precheck_comment_once'):
+        a._poll_background_install_watch_once()
+        a._launch_check_after_install.assert_not_called()
+        assert not entry.get('completion_pending')
+        a._automation_toggle_pause()
+        a._poll_background_install_watch_once()
+    assert not a._automation_pause_event.is_set()
+    a._launch_check_after_install.assert_called_once()
+    a._apply_background_install_completion.assert_called_once()
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_foreground_precheck_waits_at_boundary_and_respects_cancellation(cancelled):
+    a, _ = app()
+    a._automation_pause_event = threading.Event()
+    a._automation_pause_event.set()
+    a._precheck_cancel_requested = False
+
+    def finish_wait(_):
+        if cancelled:
+            a._precheck_cancel_requested = True
+        else:
+            a._automation_pause_event.clear()
+
+    with patch('gui.time.sleep', side_effect=finish_wait) as sleep:
+        assert a._wait_for_precheck_resume() is not cancelled
+    sleep.assert_called_once()

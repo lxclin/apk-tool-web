@@ -89,6 +89,49 @@ def test_saved_operation_resumes_totals_and_new_operation_is_independent():
     assert op.counts()['completed']==1
 
 
+def test_parameter_streak_restarts_when_stage_changes_and_counts_actual_attempts():
+    op = BatchProgress()
+    a, b = task(1), task(2)
+    op.add([('', a), ('', b)])
+    identity = ('pixel', '132')
+    code = 'DETECTION_SUPPLEMENT_FAILED'
+    for stage in ('appsflyer_key', 'firebase_ad_config'):
+        assert op.record_parameter_result(a.package_name, identity, code,
+                                          {'_supplement_failure': {'stage': stage}}) == 1
+    assert not op.parameter_hold(a.package_name, identity)
+    assert op.record_parameter_result(b.package_name, (), code, {}) == 0
+    assert '参数获取异常：2 个包，3 次' in op.summary()
+
+
+def test_retry_queue_reopens_all_selected_rows_before_first_task_starts():
+    tasks = [task(n) for n in range(14)]
+    op = BatchProgress()
+    op.add([('', t) for t in tasks])
+    for t in tasks:
+        op.record(t, 'needs_review', '适配已结束')
+    op.record(tasks[0], 'succeeded', '适配已结束')
+    op.queue([('', tasks[12]), ('', tasks[13])])
+    counts = op.counts()
+    assert (counts['completed'], counts['pending'], counts['total']) == (12, 2, 14)
+    assert counts['succeeded'] == 1 and counts['needs_review'] == 11
+    assert '已完成 12/14（85%）' in op.summary()
+    assert {row['package_name'] for row in op.pending_rows()} == {
+        tasks[12].package_name, tasks[13].package_name}
+    restored = BatchProgress(json.loads(json.dumps(op.state())))
+    assert restored.counts() == counts
+    restored.record(tasks[12], 'succeeded', '适配已结束')
+    assert restored.counts()['pending'] == 1
+    assert restored.counts()['completed'] == 13
+
+
+def test_reopening_empty_queue_keeps_completed_results():
+    op = BatchProgress(); t = task(1)
+    op.add([('', t)]); op.record(t, 'crashed', '适配已结束')
+    before = op.state()
+    op.queue([])
+    assert op.state() == before
+
+
 @pytest.mark.parametrize('result,outcome', [
     ({'code':'IAP_ONLY'},'other'),
     ({'code':'ALL_NETWORK_NO_PACKAGE'},'other'),
@@ -123,6 +166,32 @@ def app_stub():
     app.automation_batch_stage_var=Mock()
     app._automation_set_status=Mock()
     return app
+
+
+@pytest.mark.parametrize('restore_saved', [False, True])
+def test_gui_retry_entry_clears_old_totals_before_worker_starts(restore_saved):
+    app = app_stub()
+    tasks = [task(n) for n in range(14)]
+    op = BatchProgress(); op.add([('', t) for t in tasks])
+    for t in tasks:
+        op.record(t, 'needs_review', '适配已结束')
+    retry = [('', t) for t in tasks[-2:]]
+    app._automation_access_allowed = Mock(return_value=True)
+    app._automation_set_running = Mock()
+    app._automation_checkpoint = {
+        'tasks': [dict(gid=t.gid, package_name=t.package_name, result='pending')
+                  for t in tasks[-2:]],
+        'operation_progress': op.state(),
+    }
+    with patch('gui.threading.Thread') as worker:
+        app._automation_start_batch_queue(retry, start_index=0, resume_stage='queued',
+            device_profile={'is_g99': False}, operation=None if restore_saved else op)
+        worker.return_value.start.assert_called_once()
+    assert '已完成 12/14（85%）' in app.automation_batch_progress_text_var.set.call_args.args[0]
+    assert '待处理 2' in app.automation_batch_progress_text_var.set.call_args.args[0]
+    assert '当前子队列：0/2' in app.automation_batch_stage_var.set.call_args.args[0]
+    assert app._batch_operation.counts()['pending'] == 2
+    assert app._automation_checkpoint['operation_progress'] == app._batch_operation.state()
 
 
 def test_gui_child_queue_reset_keeps_cumulative_and_stale_publish_cannot_overwrite():

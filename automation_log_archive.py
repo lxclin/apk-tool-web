@@ -7,6 +7,9 @@ import subprocess
 import threading
 import time
 from collections import deque
+from datetime import datetime
+from uuid import uuid4
+from recognition_rules import AUTODETECTOR_ROUND_START
 from replay_reporting import DisplayObservations
 
 MAX_RUN_BYTES = 20 * 1024 * 1024
@@ -42,7 +45,7 @@ def cleanup_archives(directory, *, now=None, max_total=MAX_TOTAL_BYTES):
 
 class RawLogArchive:
     def __init__(self, adb, uid, report_path, package, *, max_bytes=MAX_RUN_BYTES,
-                 device_serial=None, recovery_delays=(0.5, 1.0)):
+                 device_serial=None, recovery_delays=(0.5, 1.0), start_at='1'):
         if not str(uid).isdigit() or int(uid) < 10000:
             raise ValueError('原始日志归档需要有效应用 UID')
         if device_serial is None:
@@ -80,6 +83,7 @@ class RawLogArchive:
         self.gaps = []
         self.last_data_at = None
         self.proc = None
+        self._start_at = start_at
         self._lines = deque()
         self._prior_detector_lines = deque(maxlen=512)
         self._display_observations = DisplayObservations()
@@ -97,6 +101,25 @@ class RawLogArchive:
         atexit.register(self.stop)
         self.thread.start()
 
+    @classmethod
+    def for_manual_replay(cls, adb, uid, report_dir, package, *, device_serial):
+        """Create a separate raw file without creating an automation verdict."""
+        if not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+', package):
+            raise ValueError('无法确认手动回放包名')
+        if (not re.fullmatch(r'[A-Za-z0-9_.:-]+', device_serial)
+                or device_serial in {'unknown', 'offline'}):
+            raise ValueError('无法确认手动回放设备')
+        stamp = subprocess.run([adb, '-s', device_serial, 'shell', "date '+%m-%d %H:%M:%S.%N'"],
+                               capture_output=True, text=True, timeout=3)
+        match = re.fullmatch(r'(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\d*', (stamp.stdout or '').strip())
+        if stamp.returncode or not match:
+            raise ValueError('无法确认设备日志起始时间')
+        now = datetime.now().astimezone()
+        serial_label = device_serial.replace(':', '_')
+        filename = f'{now:%H%M%S}_{package}_manual_{serial_label}_{uuid4().hex[:8]}.json'
+        path = Path(report_dir) / f'{now:%Y-%m-%d}' / filename
+        return cls(adb, uid, path, package, device_serial=device_serial, start_at=match[1])
+
     def _spawn(self):
         with self._proc_lock:
             if self.stop_event.is_set():
@@ -104,9 +127,10 @@ class RawLogArchive:
             # Recovery appends from near now; gaps remain explicit, no buffer clear.
             self._stderr_tail = b''
             self.proc = subprocess.Popen(
-                [*self._adb, 'logcat', '--uid', self.uid, '-v', 'threadtime', '-T', '1'],
+                [*self._adb, 'logcat', '--uid', self.uid, '-v', 'threadtime', '-T', self._start_at],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
+            self._start_at = '1'
             proc = self.proc
             self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True)
             self._stderr_thread.start()
@@ -203,7 +227,9 @@ class RawLogArchive:
     def _read(self, handle):
         try:
             with handle:
-                while not self.stop_event.is_set():
+                # On stop, terminate the producer and drain bytes still queued
+                # in its pipe so the final ad callback reaches the file.
+                while True:
                     chunk = os.read(self.proc.stdout.fileno(), 65536)
                     if not chunk:
                         if self.stop_event.is_set():
@@ -298,7 +324,7 @@ class RawLogArchive:
             lines = list(self._lines)
         # Do not serve trailing callbacks from a previous process while a
         # restarted detector has not begun its own round yet.
-        start = next((i for i, s in enumerate(lines) if 'ZGSDK.AutoDetector: 开始聚合平台检测' in s), None)
+        start = next((i for i, line in enumerate(lines) if AUTODETECTOR_ROUND_START.search(line)), None)
         return lines[start:] if start is not None else []
 
     def display_observations(self):

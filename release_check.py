@@ -13,6 +13,8 @@ REQUIRED_FILES = (
     "main.py", "main_web.py", "gui.py", "server.py", "static/index.html",
     "APK Tool.spec", "APK Tool Standard.spec", "APK Tool Internal.spec",
     "APK Tool Web.spec", "build_editions.sh",
+    "APK Tool Distribution.spec", "build_distribution.sh",
+    "runtime_hooks/distribution_edition.py",
     "runtime_hooks/standard_edition.py", "runtime_hooks/internal_edition.py",
     "android/share-receiver/build/apk-tool-share-receiver.apk",
 )
